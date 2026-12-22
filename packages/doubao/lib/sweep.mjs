@@ -209,10 +209,18 @@ export async function sweepRewards(opts = {}) {
       timeoutMs: opts.claimTimeoutMs ?? 30000,
       // The client is already up (step 1); autoLaunch here would race it.
       autoLaunch: false,
+      assertAccount: opts.assertAccount,
     }).catch((e) => ({ clicked: [], clickedCodes: [], error: String(e?.message ?? e) }))
     report.clicked = r.clicked ?? []
     report.clickedCodes = r.clickedCodes ?? []
-    if (r.error) report.notes.push(`领取时客户端不可用：${r.error}`)
+    if (r.accountGuard?.ok === false) {
+      // A refused account guard is NOT "nothing left to claim". Escalate it so
+      // the caller can never report a successful day.
+      report.error = "account-guard"
+      report.notes.push(`已拒绝领取：${r.accountGuard.error}`)
+    } else if (r.error) {
+      report.notes.push(`领取时客户端不可用：${r.error}`)
+    }
     // A reachable client whose activity page renders zero cards is almost
     // always "the client is not signed in to this account" — the page then
     // shows the 去下载 / login placeholder instead of the reward grid.
@@ -360,7 +368,12 @@ export async function sweepRewards(opts = {}) {
           codes: targets.map((t) => t.code),
           timeoutMs: opts.claimTimeoutMs ?? 30000,
           autoLaunch: false,
+          assertAccount: opts.assertAccount,
         }).catch(() => ({ clicked: [] }))
+        if (r2.accountGuard?.ok === false) {
+          report.error = "account-guard"
+          report.notes.push(`已拒绝领取：${r2.accountGuard.error}`)
+        }
         if (r2.clicked?.length) {
           report.clicked.push(...r2.clicked)
           report.clickedCodes.push(...(r2.clickedCodes ?? []))

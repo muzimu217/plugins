@@ -44,7 +44,17 @@ import { diagnoseClient, stageLabel } from "./lib/client-status.mjs"
 import { launchBrowserLogin, findBrowserBinary } from "./lib/browser-login.mjs"
 import { appPath, relaunchCommand, PLATFORM_NAME } from "./lib/platform.mjs"
 import { dynamicModels } from "./lib/client-models.mjs"
-import { checkClientAccount } from "./lib/account-guard.mjs"
+import { fetchModelCatalog } from "./lib/model-catalog.mjs"
+import { bindConversationModel } from "./lib/conversation-model.mjs"
+import { checkClientIdentity } from "./lib/account-guard.mjs"
+import { sessionFingerprint } from "./lib/account-identity.mjs"
+import { fetchDoubaoProfile } from "./lib/doubao-profile.mjs"
+import { restoreClientAccount, switchClientAccount, verifyClientAccount } from "./lib/client-switch.mjs"
+import { publicAccounts } from "./lib/account-vault.mjs"
+import { hostAccountSummary } from "./lib/host-accounts.mjs"
+import { appendRunLog } from "./lib/run-log.mjs"
+import { readOptions } from "./lib/plugin-options.mjs"
+import { recordDailyCredit } from "./lib/daily-credit.mjs"
 
 // Whether the plugin should drive the desktop client to claim the daily
 // credit itself (built-in auto-check-in). Set by the provider config UI
@@ -61,20 +71,32 @@ let autoCheckinEnabled = process.env.DOUBAO_AUTO_CHECKIN !== "0"
 let autoLaunchClient = process.env.DOUBAO_CLIENT_AUTOLAUNCH !== "0"
 
 // How hard the *first* sweep tries to actually earn the +100 tasks:
-//   off   — claim only
+//   off   — claim only (DEFAULT)
 //   probe — run one task to learn whether this path credits at all, then stop
 //   full  — run every drivable task (capped by DOUBAO_MAX_TASK_TURNS, spends
 //           quota on each)
-// Later sweeps never run tasks; the setting only shapes the install-time pass.
-// Default `full`: "installed it, it found the claimable tasks and went and did
-// them" is the whole promise. Each turn is cut the moment its task flips to
-// 可领取, so the bill is one short answer per task, not a full document.
-let firstRunTaskMode = TASK_MODES.includes(process.env.DOUBAO_FIRST_RUN_TASKS)
+//
+// Claiming credit that is already earned (daily sign-in, reached milestone
+// tiers) is a different thing from *running campaign tasks to earn new credit*.
+// The former stays on by default; the latter is opt-in. Driving tasks spends
+// the account's quota and looks like reward farming when distributed, so a
+// fresh install must never do it unless the owner explicitly asked for it.
+const envTaskMode = process.env.DOUBAO_FIRST_RUN_TASKS
+let firstRunTaskMode = TASK_MODES.includes(envTaskMode) ? envTaskMode : "off"
 // How hard EVERY check-in (not just the first) tries to earn the +100 tasks.
-// Default `full` so a drained campaign isn't the only thing that gets attention:
-// the sweep only ever drives tasks still at status 1, so a spent campaign is
-// free. Overridden by the `autoTasksDaily` setting (see the plugin's config).
-let dailyTaskMode = "full"
+// Off by default for the same reason; both knobs can be turned on in the
+// provider config (`autoTasks` / `autoTasksDaily`) or with the env var above.
+let dailyTaskMode = "off"
+
+// One desktop client, many accounts. When a check-in is asked for account A
+// while the client is signed in to B, the plugin used to refuse (clicking would
+// credit B). With this opt-in switch it instead swaps the client's cookie jar
+// to A for the duration of the sweep and puts B back afterwards. OFF by
+// default: switching the user's live GUI is disruptive, so it is an explicit
+// decision (provider config `autoSwitchAccounts`, or DOUBAO_AUTO_SWITCH=1).
+// The CLI `accounts.mjs checkin-all` does the same thing for every account in
+// one explicit run, without needing this flag.
+let autoSwitchAccounts = process.env.DOUBAO_AUTO_SWITCH === "1"
 
 const DETAIL_URL = "https://www.doubao.com/alice/ug/campaign/v3/detail/"
 const CHECKIN_URL = "https://www.doubao.com/alice/ug/campaign/landing/checkin"
@@ -129,64 +151,71 @@ const MAX_CONCURRENCY = 1
 //   * deep-thinking rides on `completion_option.use_deep_think` plus
 //     `need_deep_think` / `cot_switch` = 10001 (captured earlier); normal = 9.
 //
-// `switch` keeps the captured `model_item_key`/`item_id` per model as a
-// reference (auto "9", Lite "seed-lite-7b"). It is NOT wired into the request:
-// the web `/samantha/chat/completion` endpoint demonstrably ignores per-message
-// model selection (a bogus key still returns 200 with the constant `bot_id`),
-// so the model is the account / conversation default. `reasoning` is real and
-// does drive `completion_option.use_deep_think`.
+// `switch` is the model's identity on the server, not a field of the chat
+// request. Doubao binds a model to a *conversation* through
+// POST /im/conversation/modify (`model_item_key`), and the chat request itself
+// carries no model at all — captured from the client, whose /chat/completion
+// body has only `option.need_deep_think`. So the plugin binds before it sends
+// (lib/conversation-model.mjs); a model with an empty key leaves the
+// conversation on whatever it already had.
 const DOUBAO_BOT_ID = "7338286299411103781" // constant across every consumer model
-const MODELS = {
-  "doubao-auto": {
-    id: "doubao-auto",
-    name: "豆包 (自动)",
-    reasoning: false,
-    switch: { modelItemKey: "9", itemId: "9", modeId: "3", agentMode: 1, reasoningEffort: 4 },
+
+// [id, display name, model_item_key, item_id, reasoning effort]
+// These keys are the real ones the client's own menu carries, from
+// /alice/slot/action_bar_v3/brief_list -> entry_list[coco_deep_thinking]
+// .active_switch_conf.menu_conf.item_list (items with agent_mode 1 are models;
+// agent_mode 2 items are 快速/专家 chat modes, not models).
+// The *-deep rows are the same model with 深度思考 on, which IS per-request
+// (`option.need_deep_think`), unlike the model itself.
+const MODEL_ROWS = [
+  ["doubao-auto", "豆包 (自动)", "9", "9", 3],
+  ["doubao-2.1-lite", "豆包 2.1 Lite", "seed-lite-7b", "10001", 3],
+  ["doubao-2.1-pro", "豆包 2.1 Pro", "5", "5", 3],
+  ["deepseek-v4.1-flash", "DeepSeek V4.1 Flash", "person-deepseek-v4-1-flash-261017", "10001", 3],
+  ["kimi-k3.1-pro", "Kimi K3.1 Pro", "person-kimi-k3-1-pro-261111", "10001", 3],
+  ["kimi-k3.1-pro-fast", "Kimi K3.1 Pro 高速", "person-kimi-k3-1-pro-highspeed-261111", "10001", 3],
+  ["kimi-k3", "Kimi K3", "person-kimi-k3-261111", "10001", 3],
+  ["glm-5.3", "GLM 5.3", "person-glm-5-3-261111", "10001", 3],
+  ["glm-5.3-flash", "GLM 5.3 Flash", "person-glm-5-3-flash-261111", "10001", 3],
+  ["deepseek-v4-pro", "DeepSeek V4 Pro", "person-deepseek-v4-pro-ga-260813", "10001", 3],
+]
+
+const CONTEXT_WINDOW = 256000
+
+function modelEntry([id, name, key, itemId, effort], { deep = false } = {}) {
+  return {
+    id: deep ? `${id}-deep` : id,
+    name: deep ? `${name} (深度思考)` : name,
+    reasoning: deep,
+    switch: {
+      modelItemKey: key,
+      itemId,
+      modeId: "3",
+      agentMode: 1,
+      reasoningEffort: effort,
+      ...(deep ? { deepThink: true } : {}),
+    },
     attachment: false,
     modalities: { input: ["text"], output: ["text"] },
-    limit: { context: 256000, output: 8192 },
+    limit: { context: CONTEXT_WINDOW, output: deep ? 32768 : 8192 },
     cost: { input: 0, output: 0, cache_read: 0, cache_write: 0 },
-  },
-  "doubao-2.1-lite": {
-    id: "doubao-2.1-lite",
-    name: "豆包 2.1 Lite",
-    reasoning: false,
-    switch: { modelItemKey: "seed-lite-7b", itemId: "10001", modeId: "3", agentMode: 1, reasoningEffort: 4 },
-    attachment: false,
-    modalities: { input: ["text"], output: ["text"] },
-    limit: { context: 256000, output: 8192 },
-    cost: { input: 0, output: 0, cache_read: 0, cache_write: 0 },
-  },
-  "doubao-2.1-pro": {
-    id: "doubao-2.1-pro",
-    name: "豆包 2.1 Pro (升级)",
-    reasoning: false,
-    // Upgrade/subscription-gated on this account — key unknown, so this falls
-    // back to the account default until a paid plan is active and a key is
-    // captured with lib/capture-models.mjs --live.
-    switch: { modelItemKey: "", itemId: "", modeId: "3", agentMode: 1, reasoningEffort: 4, upgradeOnly: true },
-    attachment: false,
-    modalities: { input: ["text"], output: ["text"] },
-    limit: { context: 256000, output: 32768 },
-    cost: { input: 0, output: 0, cache_read: 0, cache_write: 0 },
-  },
-  "doubao-2.1-pro-deep": {
-    id: "doubao-2.1-pro-deep",
-    name: "豆包 2.1 Pro (深度思考)",
-    reasoning: true,
-    switch: { modelItemKey: "", itemId: "", modeId: "3", agentMode: 1, reasoningEffort: 4, deepThink: true },
-    attachment: false,
-    modalities: { input: ["text"], output: ["text"] },
-    limit: { context: 256000, output: 32768 },
-    cost: { input: 0, output: 0, cache_read: 0, cache_write: 0 },
-  },
+  }
 }
+
+const MODELS = Object.fromEntries(
+  MODEL_ROWS
+    .flatMap((row) => [modelEntry(row), modelEntry(row, { deep: true })])
+    .map((m) => [m.id, m]),
+)
 
 // ---------------------------------------------------------------------------
 // Local ledger. Only timestamps and enums, never a cookie or a token.
 // ~/.config/magpie/<provider>-state.json, deliberately NOT the host's
 // plugin-auth.json (credentials) nor plugin-checkin.json.
 // ---------------------------------------------------------------------------
+
+// One id per process: the IM endpoints reject a request without it.
+const WEB_TAB_ID = crypto.randomUUID()
 
 const STATE_VERSION = 1
 const STATE_TTL_MS = 30 * 86_400_000
@@ -264,6 +293,87 @@ function cookieOf(auth) {
 function csrfOf(cookie) {
   const m = /(?:^|;\s*)(?:passport_csrf_token|passport_csrf_token_default)=([^;]+)/.exec(cookie ?? "")
   return m ? m[1].trim() : ""
+}
+
+// A sign-in only becomes an account row in magpie when host.js save() can
+// persist it: it writes results carrying `refresh` (oauth branch, which keeps
+// accountId + uid) or `key` (api branch). Our old result was
+// {type:"success", cookie, uid, source} — none of those fields — so "add
+// another account" appeared to succeed yet silently created nothing. That is
+// why the app kept showing a single Doubao account.
+//
+// Return both: refresh/access/expires make save() take the oauth branch and
+// keep accountId + uid; key + metadata.cookie keep cookieOf()/accountKeyOf()
+// working for this plugin's own hooks. The accountId matches
+// hostAccountName() in lib/host-accounts.mjs so magpie's settle() merges a
+// re-login of the same account instead of producing a duplicate row.
+//
+// `opts.name` is the real Doubao nickname (fetched separately by
+// resolveSignIn). When omitted we fall back to a fingerprint label, so login
+// still returns a usable result offline.
+function signInResult(cookie, uid, source, opts = {}) {
+  const full = String(cookie ?? "").trim()
+  const fp = sessionFingerprint(full)
+  const who = String(uid ?? "").trim()
+  const fallback = `豆包 ${fp.slice(0, 8)}`
+  const display = String(opts?.name ?? "").trim() || fallback
+  return {
+    type: "success",
+    refresh: "",
+    access: full,
+    expires: 0,
+    key: full,
+    metadata: {
+      cookie: full,
+      uid: who,
+      source,
+      fingerprint: fp,
+      capturedAt: new Date().toISOString(),
+      ...(opts?.avatarUrl ? { avatarUrl: opts.avatarUrl } : {}),
+    },
+    accountId: display,
+    name: display,
+    ...(who ? { uid: who } : {}),
+  }
+}
+
+// Async wrapper: resolve the real Doubao nickname before building the result.
+// Best-effort — any failure falls back to the fingerprint label so login never
+// breaks. The host awaits authorize() (host.js:2250), so returning a Promise
+// here is correct. Kept module-private on purpose: check.mjs treats every
+// exported function as an OpenCode plugin entry.
+async function resolveSignIn(cookie, uid, source, opts = {}) {
+  const full = String(cookie ?? "").trim()
+  let profile = null
+  try {
+    profile = await fetchDoubaoProfile(full, { timeoutMs: opts.timeoutMs ?? 8000 })
+  } catch {}
+  const fallback = `豆包 ${sessionFingerprint(full).slice(0, 8)}`
+  const display = profile?.ok ? (profile.name || profile.screenName || fallback) : fallback
+  return signInResult(full, uid, source, {
+    name: display,
+    ...(profile?.ok && profile.avatarUrl ? { avatarUrl: profile.avatarUrl } : {}),
+  })
+}
+
+// magpie's convention (used by the official doubao-work plugin): a model list
+// that could NOT be read from Doubao's live menu carries this symbol, and the
+// host keeps the account's previous list instead of replacing it with our
+// static table. Without it, a client that happens to be closed overwrites the
+// user's saved model choices with defaults every time models are listed.
+const FELL_BACK = Symbol.for("magpie.fellBack")
+function fellBackModels(models) {
+  return { ...models, [FELL_BACK]: true }
+}
+
+/** Pure: a live menu list is authoritative; a stale/static one is advisory. */
+function modelsForMenu(menu) {
+  const models = menu?.models ?? MODELS
+  // No menu at all is the same as "could not read a live list".
+  const source = menu?.source ?? "fallback"
+  return source === "fallback" || source === "cache-stale"
+    ? fellBackModels(models)
+    : models
 }
 
 // ---------------------------------------------------------------------------
@@ -464,6 +574,17 @@ function rememberSweep(accountKey, report) {
   })
 }
 
+// How much credit this account gained TODAY (Beijing day). Shared with the
+// patrol CLI via lib/daily-credit.mjs so the panel shows the real delta even
+// when the CLI did the claiming in a separate process. Display-only.
+function noteDailyCredit(accountKey, totalAmount, signinReward = 0) {
+  const ledger = recordDailyCredit(accountKey, totalAmount)
+  // 今日签到奖励是确定的当日收益。账本基线若恰好建立在签到之后（宿主自动签到
+  // 先于插件首次读取发生），增量会漏掉这笔，出现「签到 +200 但今日 +50」这种
+  // 自相矛盾的展示。显示时至少算上签到奖励，数字才对得上卡片上的绿色标签。
+  return Math.max(ledger, Number(signinReward) || 0)
+}
+
 // The chat endpoint's own ids: one conversation per account, kept so a second
 // turn continues rather than starting over. The host has no field for it, so
 // it lives in the ledger beside the cooldowns.
@@ -590,8 +711,19 @@ async function fetchDoubaoStatus(cookie, accountKey, deviceSeed) {
 // The re-read-after-click loop lives in lib/sweep.mjs, beside the clicks it
 // verifies.
 
-async function checkinDoubao(cookie, accountKey, deviceSeed) {
+async function checkinDoubao(cookie, accountKey, deviceSeed, runCtx = null) {
   const seen = stateRead("doubao").accts[accountKey] ?? {}
+  // Fill the shared log context as soon as status is known, so even an early
+  // return (expired / cooling / ineligible) leaves a trace with what we saw.
+  const noteCtx = (s) => {
+    if (!runCtx) return
+    runCtx.checkedIn = Boolean(s?.checkin?.checkedIn)
+    runCtx.total = Number(s?.totalAmount) || 0
+    runCtx.pendingCredit = claimableCredit(s)
+    runCtx.pendingTasks = (s?.tasks ?? [])
+      .filter((t) => t && t.status === 1 && t.kind !== "daily_signin")
+      .map((t) => t.title || t.code)
+  }
 
   // Already known dead today: do not touch the endpoint again. The host would
   // otherwise re-ask with the same dead cookie every 30 minutes (~48/day).
@@ -605,6 +737,7 @@ async function checkinDoubao(cookie, accountKey, deviceSeed) {
   }
 
   const st = await fetchDoubaoStatus(cookie, accountKey, deviceSeed)
+  noteCtx(st)
   if (st.loginInvalid) {
     fuseAuthExpired(accountKey)
     return { outcome: "failed", message: "豆包会话已失效，请重新登录后重新捕获 Cookie" }
@@ -612,6 +745,10 @@ async function checkinDoubao(cookie, accountKey, deviceSeed) {
   if (st.cooling) return { outcome: "failed", message: "豆包暂时限流（本地冷却中），稍后自动重试" }
   if (st.unexpected) return { outcome: "failed", message: `豆包接口异常（${st.code}）` }
   if (!st.checkin) return { outcome: "ineligible", message: "当前账号无签到任务（活动未开放或企业账号不支持）", ...settled(accountKey) }
+
+  // Today's earned credit, for the account panel. Display-only.
+  const todayCredit = noteDailyCredit(accountKey, st.totalAmount, st.checkin?.rewardAmount)
+  const creditTail = todayCredit > 0 ? ` · 今日已累计 +${todayCredit} 点` : ""
   const enabled = autoCheckinEnabled && process.env.DOUBAO_AUTO_CHECKIN !== "0"
   // The install-time pass. A brand-new account has never been swept, so the
   // first check-in after install does more than sign in: it claims everything
@@ -631,7 +768,35 @@ async function checkinDoubao(cookie, accountKey, deviceSeed) {
   // for the first run: an account that signed in by hand still needs its
   // install-time sweep.
   if (st.checkin.checkedIn && claimableCredit(st) === 0 && !firstRun) {
-    return { outcome: "done", streak: st.checkin.continuousDays, message: "今天已签到", ...settled(accountKey) }
+    return { outcome: "done", streak: st.checkin.continuousDays, message: `今天已签到${creditTail}`, todayCredit, ...settled(accountKey) }
+  }
+
+  // Already signed in, but credit is still waiting to be collected. If the
+  // client now happens to be on ANOTHER account, the guard below would refuse
+  // the click and the host would paint a red "签到失败" over an account that
+  // actually succeeded today. That is both wrong and ugly. The sign-in itself
+  // is done; pending rewards are a separate, retryable matter. Report the
+  // SUCCESS (with today's credit) and put the pending note in a soft field the
+  // panel can show without styling it as an error.
+  if (st.checkin.checkedIn && claimableCredit(st) > 0) {
+    const liveForGuard = await harvestClientCookies().catch(() => null)
+    const guardVerdict = checkClientIdentity(
+      liveForGuard?.ok ? sessionFingerprint(liveForGuard.cookie) : "",
+      sessionFingerprint(cookie),
+    )
+    if (!guardVerdict.ok && !autoSwitchAccounts) {
+      const pending = claimableCredit(st)
+      return {
+        outcome: "done",
+        streak: st.checkin.continuousDays,
+        todayCredit,
+        message: `今天已签到${creditTail} · ${pending} 点待客户端结算后自动领取`,
+        pendingCredit: pending,
+        // NOT settled: the milestone is still collectable today, so the host
+        // must keep retrying (the patch that hides the error must not hide the
+        // pending grant until tomorrow).
+      }
+    }
   }
   if (triesExhausted && claimableCredit(st) > 0) {
     const diag = await diagnoseClient().catch(() => null)
@@ -669,113 +834,215 @@ async function checkinDoubao(cookie, accountKey, deviceSeed) {
   // campaign with the real auth cookie the plugin already holds; that reflects
   // the claim authoritatively.
   if (enabled) {
-    // 多账号安全：豆包客户端一次只登录一个账号，而签到必须靠它 webview 里
-    // 的真实点击。若客户端登录的是另一个账号，这一下点下去，奖励就领到那个
-    // 人头上去了。所以先核对客户端的 uid 与本账号是否一致：不一致就直说，
-    // 绝不动手。（读不到客户端 uid 时不拦——后面的 sweep 会自己报连不上。）
-    if (deviceSeed) {
+    // `result` is a single object reference, not a stack of early returns: the
+    // finally block below can then append a warning when restoring the user's
+    // original account failed. A restore failure must never be silent.
+    let result = null
+    let restoreSnapshot = null
+    try {
+      // 多账号安全：豆包客户端一次只登录一个账号，而签到必须靠它 webview 里
+      // 的真实点击。若客户端登录的是另一个账号，这一下点下去，奖励就领到那个
+      // 人头上去了。所以先比对「会话指纹」——不能用 uid：客户端的 uid_tt 是
+      // 32 位十六进制，而宿主存的 uid 往往是数字 passport uid，同一个人也会
+      // 被误判成两个账号（2026-11-14 实测）。指纹锚定单个稳定的 sessionid，
+      // 不受轮换安全 Cookie 与「粘贴的 Cookie / CDP 读回的 jar」集合差异影响。
       const live = await harvestClientCookies().catch(() => null)
-      const verdict = checkClientAccount(live?.ok ? live.uid : "", deviceSeed)
-      if (!verdict.ok) return { outcome: "failed", message: verdict.message }
-    }
-    // The env switch is read here, not only in config(): a host (or a test)
-    // that never calls config() must still be able to forbid launching a GUI.
-    const allowClient = autoLaunchClient && process.env.DOUBAO_CLIENT_AUTOLAUNCH !== "0"
-    // One sweep, shared with the install-time pass: bring the client to an
-    // attachable state (launch it, or restart it with the debug port), claim
-    // every earned reward, and — on the first run only — try the +100 tasks
-    // once. lib/sweep.mjs owns the order and the guards; this function only
-    // decides what the outcome means for the host's retry schedule.
-    const report = await sweepRewards({
-      port: Number(process.env.DOUBAO_CDP_PORT ?? 9333),
-      allowRestart: allowClient,
-      allowLaunch: allowClient,
-      taskMode: enabled ? (firstRun ? firstRunTaskMode : dailyTaskMode) : "off",
-      readStatus: () => fetchDoubaoStatus(cookie, accountKey, deviceSeed),
-      readTaskStatus: async (code) => {
-        const s = await fetchDoubaoStatus(cookie, accountKey, deviceSeed)
-        return (s?.tasks ?? []).find((t) => t.code === code)?.status ?? null
-      },
-    }).catch((e) => ({
-      ok: false,
-      clientReady: false,
-      credit: 0,
-      claimed: [],
-      clicked: [],
-      tasks: [],
-      notes: [`清扫失败：${e?.message ?? e}`],
-      at: new Date().toISOString(),
-    }))
+      const verdict = checkClientIdentity(
+        live?.ok ? sessionFingerprint(live.cookie) : "",
+        sessionFingerprint(cookie),
+      )
+      if (!verdict.ok) {
+        if (!autoSwitchAccounts) {
+          // Not signed in and the client is on another account: this really is
+          // a "can't do it now" case. Keep it short — the host renders message
+          // verbatim in red, and a stack of internal guard notes is unreadable.
+          result = { outcome: "failed", message: "签到需客户端切换到本账号后点击，稍后将自动重试" }
+        } else {
+          // Opt-in: swap the client's jar to THIS account for one sweep, then
+          // put the user's original account back. A failed switch never
+          // reaches a click, and switchClientAccount rolls back internally.
+          const sw = await switchClientAccount({
+            port: Number(process.env.DOUBAO_CDP_PORT ?? 9333),
+            cookie,
+          }).catch((e) => ({ ok: false, error: String(e?.message ?? e) }))
+          if (!sw.ok) {
+            // If the internal rollback also failed, restore again in finally.
+            if (sw.snapshot?.length && !sw.restored) restoreSnapshot = sw.snapshot
+            result = {
+              outcome: "failed",
+              message: `多账号自动切换失败：${sw.error ?? sw.code ?? "unknown"}（未领取，${sw.restored ? "已回滚原账号" : "正在恢复原账号"}）`,
+            }
+          } else {
+            restoreSnapshot = sw.snapshot
+          }
+        }
+      }
 
-    // A first run only *completes* when the client was actually reachable;
-    // otherwise it stays open and the next check-in tries again.
-    if (firstRun && report.ok) markFirstRun(accountKey, report)
-    else if (!firstRun) rememberSweep(accountKey, report)
+      if (!result) {
+      // The env switch is read here, not only in config(): a host (or a test)
+      // that never calls config() must still be able to forbid launching a GUI.
+      const allowClient = autoLaunchClient && process.env.DOUBAO_CLIENT_AUTOLAUNCH !== "0"
+      // One sweep, shared with the install-time pass: bring the client to an
+      // attachable state (launch it, or restart it with the debug port), claim
+      // every earned reward, and — on the first run only — try the +100 tasks
+      // once. lib/sweep.mjs owns the order and the guards; this function only
+      // decides what the outcome means for the host's retry schedule.
+      const report = await sweepRewards({
+        port: Number(process.env.DOUBAO_CDP_PORT ?? 9333),
+        allowRestart: allowClient,
+        allowLaunch: allowClient,
+        taskMode: enabled ? (firstRun ? firstRunTaskMode : dailyTaskMode) : "off",
+        // Verify-only guard (no re-assert): this hook may NOT switch the live
+        // client unless autoSwitchAccounts was opted in. If the client ended up
+        // on another account, claimRewards refuses the click instead of
+        // crediting the wrong person.
+        assertAccount: (session) => verifyClientAccount(session, cookie),
+        readStatus: () => fetchDoubaoStatus(cookie, accountKey, deviceSeed),
+        readTaskStatus: async (code) => {
+          const s = await fetchDoubaoStatus(cookie, accountKey, deviceSeed)
+          return (s?.tasks ?? []).find((t) => t.code === code)?.status ?? null
+        },
+      }).catch((e) => ({
+        ok: false,
+        clientReady: false,
+        credit: 0,
+        claimed: [],
+        clicked: [],
+        tasks: [],
+        notes: [`清扫失败：${e?.message ?? e}`],
+        at: new Date().toISOString(),
+      }))
 
-    const tail = report.notes?.length ? `（${report.notes.join("；")}）` : ""
+      // A first run only *completes* when the client was actually reachable;
+      // otherwise it stays open and the next check-in tries again.
+      if (firstRun && report.ok) markFirstRun(accountKey, report)
+      else if (!firstRun) rememberSweep(accountKey, report)
 
-    if (report.credit > 0) {
-      const detail = report.claimed.map((g) => `${g.label} +${g.credit}`).join("、")
-      return {
-        outcome: "claimed",
-        credit: report.credit,
-        message: `${firstRun ? "首次安装扫描完成" : "已自动领取"}：${detail} ✅（合计 +${report.credit}）${tail}`,
-        ...settled(accountKey),
+      const tail = report.notes?.length ? `（${report.notes.join("；")}）` : ""
+      // Honest wording: restoration is attempted in finally, and its result is
+      // appended to the message below rather than promised up front.
+      const switchTail = restoreSnapshot ? "（本次已临时切换本机账号）" : ""
+
+      // A refused account guard is never "nothing left to claim" — but it is
+      // also not a debugging transcript. The host paints `message` in red in
+      // the account panel; keep it short and put the detail in a soft field.
+      if (report.error === "account-guard") {
+        result = {
+          outcome: "failed",
+          message: "客户端当前在另一个账号，已跳过点击以免领错，稍后自动重试",
+          pendingCredit: claimableCredit(st),
+          guardDetail: report.notes?.join("；") || "账号指纹不匹配",
+        }
+      } else if (report.credit > 0) {
+        const detail = report.claimed.map((g) => `${g.label} +${g.credit}`).join("、")
+        // sweep 的 report.total / checkedIn 是「点击前」读到的状态；直接拿去写
+        // 运行日志会把一次成功的自动补领记成「未签 · 今日+0 · 待领 N」，看起来
+        // 像校验/补领没做到。领取后回读一次服务端事实，刷新日志上下文和今日
+        // 收益，按天汇总才有正确的到账数字（2026-11-21 实测漏记 +200）。
+        const after = await fetchDoubaoStatus(cookie, accountKey, deviceSeed).catch(() => null)
+        let creditedToday = Math.max(todayCredit, report.credit)
+        if (after && !after.loginInvalid && !after.unexpected) {
+          noteCtx(after)
+          // 领取后 total 已上涨，重新结算今日账本才拿到「签到+里程碑」的组合
+          // 增量（只取 max(旧值, report.credit) 会漏掉同一次领的签到那部分）。
+          creditedToday = noteDailyCredit(accountKey, after.totalAmount, after.checkin?.rewardAmount)
+        }
+        result = {
+          outcome: "claimed",
+          credit: report.credit,
+          todayCredit: creditedToday,
+          message: `${firstRun ? "首次安装扫描完成" : "已自动领取"}：${detail} ✅（合计 +${report.credit}）${tail}${switchTail}`,
+          ...settled(accountKey),
+        }
+      } else if (report.ok && report.clicked.length) {
+        // Clicked, but the server has not acknowledged yet. Stay retryable:
+        // settling here would silently skip the grant for the whole day.
+        result = {
+          outcome: "failed",
+          message: `已点击「${report.clicked.join("」「")}」但豆包接口未确认，30 分钟后自动重试（也可在客户端手动补点）`,
+        }
+      } else if (report.ok && report.targets?.length) {
+        // Client was reachable but the page never rendered the card we needed.
+        result = {
+          outcome: "failed",
+          message:
+            "豆包客户端已连接，但活动页暂未出现可点击的签到/领取按钮，30 分钟后自动重试" +
+            (report.notes?.length ? `（${report.notes.join("；")}）` : "（也可在客户端手动补点）"),
+        }
+      } else if (report.ok) {
+        result = {
+          outcome: "done",
+          streak: st.checkin.continuousDays,
+          message: firstRun
+            ? `首次安装扫描完成：${summarizeSweep(report)}${tail}`
+            : `今天已签到 · 累计 ${report.total ?? st.totalAmount} 点`,
+          ...settled(accountKey),
+        }
+      } else if (st.checkin.checkedIn && claimableCredit(st) === 0) {
+        // Nothing is waiting to be collected, so a retry buys nothing.
+        result = {
+          outcome: "done",
+          streak: st.checkin.continuousDays,
+          message: firstRun ? "今天已签到 · 首次福利扫描会在豆包客户端可用时自动补做" : "今天已签到",
+          ...settled(accountKey),
+        }
+      } else {
+        // There IS credit waiting, so this has to stay retryable — but only
+        // until the daily cap, after which the guidance below settles the day.
+        bumpClientTry(accountKey)
+        if (triesToday + 1 < maxTries) {
+          const stage = report.client?.stage && report.client.stage !== "unknown"
+            ? stageLabel(report.client.stage)
+            : "客户端不可用"
+          result = {
+            outcome: "failed",
+            message: `豆包客户端尚不可用（${stage}），30 分钟后自动重试。${report.notes?.length ? report.notes.join("；") : ""}`,
+          }
+        }
       }
-    }
-    if (report.ok && report.clicked.length) {
-      // Clicked, but the server has not acknowledged yet. Stay retryable:
-      // settling here would silently skip the grant for the whole day.
-      return {
-        outcome: "failed",
-        message: `已点击「${report.clicked.join("」「")}」但豆包接口未确认，30 分钟后自动重试（也可在客户端手动补点）`,
       }
-    }
-    if (report.ok && report.targets?.length) {
-      // Client was reachable but the page never rendered the card we needed
-      // (still loading, or the client is not signed in to this account).
-      return {
-        outcome: "failed",
-        message:
-          "豆包客户端已连接，但活动页暂未出现可点击的签到/领取按钮，30 分钟后自动重试" +
-          (report.notes?.length ? `（${report.notes.join("；")}）` : "（也可在客户端手动补点）"),
+
+      // Final gate: a check-in that ALREADY SUCCEEDED today must never be
+      // painted as 签到失败. Every failure above is about collecting a *pending*
+      // reward or reaching the client, not about the sign-in itself. When the
+      // server says checked_in_today:true, downgrade to a positive done with
+      // today's credit; keep the reason only as a soft field for the panel.
+      if (result && result.outcome === "failed" && st.checkin?.checkedIn) {
+        const pending = claimableCredit(st)
+        result = {
+          outcome: "done",
+          streak: st.checkin.continuousDays,
+          todayCredit,
+          pendingCredit: pending,
+          message: `今天已签到${creditTail}` + (pending > 0 ? ` · ${pending} 点待客户端结算后自动领取` : ""),
+        }
       }
-    }
-    if (report.ok) {
-      return {
-        outcome: "done",
-        streak: st.checkin.continuousDays,
-        // The first run gets the full picture; an ordinary day only needs the
-        // two facts the user cares about.
-        message: firstRun
-          ? `首次安装扫描完成：${summarizeSweep(report)}${tail}`
-          : `今天已签到 · 累计 ${report.total ?? st.totalAmount} 点`,
-        ...settled(accountKey),
-      }
-    }
-    // report.ok === false → the client is not attachable.
-    if (st.checkin.checkedIn && claimableCredit(st) === 0) {
-      // Nothing is waiting to be collected, so a retry buys nothing: settle as
-      // signed and leave the first-run sweep pending, to be finished on a day
-      // when the client happens to be up.
-      return {
-        outcome: "done",
-        streak: st.checkin.continuousDays,
-        message: firstRun ? "今天已签到 · 首次福利扫描会在豆包客户端可用时自动补做" : "今天已签到",
-        ...settled(accountKey),
-      }
-    }
-    // There IS credit waiting, so this has to stay retryable (the host comes
-    // back in 30 minutes) — but only until the daily cap, after which the
-    // guidance below settles the day instead of asking forever.
-    bumpClientTry(accountKey)
-    if (triesToday + 1 < maxTries) {
-      const stage = report.client?.stage && report.client.stage !== "unknown"
-        ? stageLabel(report.client.stage)
-        : "客户端不可用"
-      return {
-        outcome: "failed",
-        message: `豆包客户端尚不可用（${stage}），30 分钟后自动重试。${report.notes?.length ? report.notes.join("；") : ""}`,
+      if (result) return result
+    } finally {
+      // Never leave the user's client on the wrong account — not even when the
+      // sweep threw, or when one of the paths above ended early.
+      if (restoreSnapshot) {
+        const rr = await restoreClientAccount({
+          port: Number(process.env.DOUBAO_CDP_PORT ?? 9333),
+          snapshot: restoreSnapshot,
+        }).catch((e) => ({ ok: false, error: String(e?.message ?? e) }))
+        if (rr.ok) {
+          if (result) result.clientRestored = true
+        } else {
+          stateUpdate("doubao", (accts) => {
+            accts[accountKey] = {
+              ...(accts[accountKey] ?? {}),
+              restoreFailedAt: new Date().toISOString(),
+              seenAt: new Date().toISOString(),
+            }
+          })
+          // `result` is an object reference, so this warning is visible in the
+          // value the caller receives — a failed restore is never silent.
+          if (result) {
+            result.clientRestored = false
+            result.message = `${result.message ?? ""} ⚠️ 恢复原账号失败：${rr.error ?? "指纹不一致"}，请在豆包客户端手动重新登录原账号`
+          }
+        }
       }
     }
   }
@@ -811,13 +1078,53 @@ async function checkinDoubao(cookie, accountKey, deviceSeed) {
 
 // The agent's request, as one Doubao turn. `model` picks the mode; everything
 // else is folded by lib/chat.mjs.
-function chatRequest(body, { cookie, csrfToken, accountKey, deviceSeed, model }) {
+// The model is a property of the conversation, not of the message: the client's
+// own /chat/completion body carries no model at all (only
+// `option.need_deep_think`). So switching means writing the binding with
+// /im/conversation/modify before the turn. The write is skipped when this
+// account already bound that same key, so a steady agent pays one extra request
+// per model change, not per turn.
+async function bindModelFor({ cookie, csrfToken, accountKey, deviceSeed, model, conversationId }) {
+  const sw = model?.switch
+  if (!sw?.modelItemKey) return { ok: false, error: "model has no key" }
+  if (!conversationId) return { ok: false, error: "no conversation yet" }
+  const seen = stateRead("doubao").accts[accountKey] ?? {}
+  if (seen.boundModel === sw.modelItemKey) return { ok: true, cached: true }
   const ids = deviceIdsFor(deviceSeed)
-  // The web endpoint ignores per-message model selection (see lib/chat.mjs
-  // buildPayload note), so a model only contributes its reasoning flag; the
-  // actual model is the account / conversation default.
+  const r = await bindConversationModel({
+    cookie,
+    csrfToken,
+    conversationId,
+    modelItemKey: sw.modelItemKey,
+    modeId: sw.modeId ?? "3",
+    agentMode: sw.agentMode ?? 1,
+    reasoningEffort: sw.reasoningEffort ?? 3,
+    deviceId: ids.tea_uuid,
+    webId: ids.web_id,
+    tabId: WEB_TAB_ID,
+  }).catch((e) => ({ ok: false, error: String(e?.message ?? e) }))
+  if (r.ok) {
+    stateUpdate("doubao", (accts) => {
+      accts[accountKey] = {
+        ...(accts[accountKey] ?? {}),
+        boundModel: sw.modelItemKey,
+        boundAt: new Date().toISOString(),
+        seenAt: new Date().toISOString(),
+      }
+    })
+  }
+  return r
+}
+
+async function chatRequest(body, { cookie, csrfToken, accountKey, deviceSeed, model }) {
+  const ids = deviceIdsFor(deviceSeed)
   const m = MODELS[String(model ?? "")] ?? {}
   const deepThink = m.reasoning ? 1 : 0
+  const conversationId = conversationOf(accountKey)
+  // Bind first: a failed binding is not fatal (the conversation keeps its
+  // current model and the turn still answers), so the reply path never dies on
+  // a control-plane hiccup.
+  const binding = await bindModelFor({ cookie, csrfToken, accountKey, deviceSeed, model: m, conversationId })
   const text = foldHistory({
     system: body.system,
     messages: body.messages ?? [],
@@ -826,12 +1133,13 @@ function chatRequest(body, { cookie, csrfToken, accountKey, deviceSeed, model })
   const payload = buildPayload({
     text,
     deepThink,
-    conversationId: conversationOf(accountKey),
+    conversationId,
   })
   return {
     url: chatURL({ deviceId: ids.tea_uuid, webId: ids.web_id }),
     headers: chatHeaders({ cookie, csrfToken }),
     payload,
+    binding,
   }
 }
 
@@ -861,7 +1169,7 @@ async function chatFetch(input, init, { getAuth, provider }) {
   }
 
   const model = body.model ?? provider?.id ?? "doubao"
-  const { url, headers, payload } = chatRequest(body, {
+  const { url, headers, payload } = await chatRequest(body, {
     cookie,
     csrfToken: csrfOf(cookie),
     accountKey,
@@ -934,18 +1242,29 @@ export const DoubaoAuthPlugin = async () => ({
     // never spawns or kills a GUI.
     autoLaunchClient = p.autoLaunchClient !== false && process.env.DOUBAO_CLIENT_AUTOLAUNCH !== "0"
     // How hard the install-time sweep tries to earn the +100 tasks:
-    //   "off"   claim only
+    //   "off"   claim only (DEFAULT)
     //   "probe" run one task to see whether the path credits at all, then stop
     //   "full"  run every drivable task on the activity page, every check-in
-    // First-run and daily use separate knobs so a cautious install can still
-    // probe once while daily runs stay aggressive (or vice-versa).
-    p.autoTasks ??= firstRunTaskMode
-    firstRunTaskMode = TASK_MODES.includes(p.autoTasks) ? p.autoTasks : "full"
-    // How hard EVERY check-in (not just the first) tries to earn the +100 tasks.
-    // "off" claim only; "probe" one task; "full" run every doable task. Defaults
-    // to full so the activity page is always drained of claimable credit.
-    p.autoTasksDaily ??= "full"
-    dailyTaskMode = TASK_MODES.includes(p.autoTasksDaily) ? p.autoTasksDaily : "full"
+    // Driving tasks to earn new credit is opt-in. `autoCheckin` (claiming
+    // credit already earned) stays on, so the sign-in and milestone tiers are
+    // still collected without this switch. An unknown value degrades to off,
+    // never to the most aggressive mode.
+    p.autoTasks ??= "off"
+    firstRunTaskMode = TASK_MODES.includes(p.autoTasks) ? p.autoTasks : "off"
+    // Same for every later check-in.
+    p.autoTasksDaily ??= "off"
+    dailyTaskMode = TASK_MODES.includes(p.autoTasksDaily) ? p.autoTasksDaily : "off"
+    // Multi-account: let a per-account check-in switch the local client to
+    // that account, claim, and restore. Default off — see the note above.
+    // This knob has no host UI toggle, so a 0600 options file acts as a durable
+    // fallback when the host did not set it explicitly. Precedence:
+    //   host explicit value > options file > built-in false.
+    // DOUBAO_AUTO_SWITCH=1 is an unconditional on; there is no env hard-off so
+    // that the options file is the single place the operator disables it.
+    if (p.autoSwitchAccounts === undefined) {
+      p.autoSwitchAccounts = readOptions().autoSwitchAccounts === true
+    }
+    autoSwitchAccounts = p.autoSwitchAccounts === true || process.env.DOUBAO_AUTO_SWITCH === "1"
   },
   provider: {
     id: "doubao",
@@ -954,12 +1273,31 @@ export const DoubaoAuthPlugin = async () => ({
     // Read at most once per 6 hours and cached, because opening that menu means
     // driving the client's window; the static MODELS table is the last resort,
     // so the provider is never empty and never fails the host's 20 s listing.
-    async models() {
+    async models(_provider, { auth } = {}) {
+      const cookie = cookieOf(auth ?? {})
+      // Preferred: the client's own action-bar catalog. It carries each model's
+      // `model_item_key` (needed to bind), it needs no window, and it is the
+      // same list the dropdown renders.
+      if (cookie) {
+        const ids = deviceIdsFor(String(auth?.uid ?? ""))
+        const cat = await fetchModelCatalog({
+          cookie,
+          deviceId: ids.tea_uuid,
+          webId: ids.web_id,
+          tabId: WEB_TAB_ID,
+          conversationId: conversationOf(accountKeyOf("doubao", auth)) || "",
+        }).catch(() => null)
+        if (cat?.ok) return cat.models
+      }
+      // No cookie, or the API refused: read the client's menu over CDP, then
+      // fall back to the static table. Never empty, never slower than the
+      // host's 20 s listing. A list that is NOT live is marked fellBack, the
+      // way the official doubao-work does it, so magpie keeps the account's
+      // previous choices instead of overwriting them with defaults.
       try {
-        const { models } = await dynamicModels({ fallback: MODELS })
-        return models
+        return modelsForMenu(await dynamicModels({ fallback: MODELS }))
       } catch {
-        return MODELS
+        return fellBackModels(MODELS)
       }
     },
   },
@@ -986,12 +1324,30 @@ export const DoubaoAuthPlugin = async () => ({
       // The device seed is NOT the ledger key: it must stay stable across a
       // cookie recapture, otherwise every re-capture looks like a new device.
       const deviceSeed = String(auth.uid ?? "")
+      const runCtx = {}
+      const accountName = String(auth.accountId || auth.name || accountKey)
       try {
-        return await checkinDoubao(String(cookie), accountKey, deviceSeed)
+        const result = await checkinDoubao(String(cookie), accountKey, deviceSeed, runCtx)
+        // Every host-triggered check-in leaves one append-only trace line, so a
+        // skipped/timed-out task can be traced afterwards (state.json only
+        // keeps the latest summary and overwrites it each run).
+        appendRunLog({
+          source: "hook", account: accountName, accountKey,
+          outcome: result?.outcome, checkedIn: runCtx.checkedIn,
+          todayCredit: result?.todayCredit ?? 0, total: runCtx.total,
+          pendingCredit: result?.pendingCredit ?? runCtx.pendingCredit,
+          pendingTasks: runCtx.pendingTasks, message: result?.message,
+        })
+        return result
       } catch (e) {
         // Network error / timeout: keep `failed` (a 30-minute retry is right
         // here) but say it was not the credential.
-        return { outcome: "failed", message: `签到请求失败：${e?.message ?? e}` }
+        const result = { outcome: "failed", message: `签到请求失败：${e?.message ?? e}` }
+        appendRunLog({
+          source: "hook", account: accountName, accountKey,
+          outcome: result.outcome, message: result.message,
+        })
+        return result
       }
     },
     // The account's experience credits, as the campaign panel reads them.
@@ -1021,6 +1377,8 @@ export const DoubaoAuthPlugin = async () => ({
         }
         if (st.cooling) return { plan: "Web 体验额度", windows: [], error: "豆包暂时限流（已进入本地冷却），稍后再查", signIn: "kept" }
         if (st.unexpected) return { plan: "Web 体验额度", windows: [], error: `豆包接口异常（${st.code}）`, signIn: "kept" }
+        const c0 = st.checkin
+        const todayCredit = noteDailyCredit(accountKey, st.totalAmount, c0?.rewardAmount)
         const credits = Number(st.totalAmount) || 0
         const windows = [
           { name: "体验额度", balance: credits, display: `${compact(credits)} credits`, unit: "credits" },
@@ -1031,8 +1389,11 @@ export const DoubaoAuthPlugin = async () => ({
           windows.push({
             name: "今日签到",
             used: c.checkedIn ? 100 : 0,
+            // 数字口径与卡片底部绿色徽章「今日已签到 +N」一致：N 是本次签到奖励。
+            // 不要再叠加账本增量（那是任务所得，属于下面独立的「今日收益」行），
+            // 否则同一张卡片出现 +50 与 +200 两个互相打架的「今日」数字。
             display: c.checkedIn
-              ? `已签（连续 ${c.continuousDays} 天 · 累计 ${c.totalDays} 天 · 本次 +${reward}）`
+              ? `已签（连续 ${c.continuousDays} 天 · 本次 +${reward} 点）`
               : `未签（待领 +${reward}）`,
             unit: "%",
             resetsAt: new Date(nextBeijingMidnight()).toISOString(),
@@ -1040,7 +1401,22 @@ export const DoubaoAuthPlugin = async () => ({
             streak: c.continuousDays,
             total: c.totalDays,
             rewardAmount: reward,
+            todayCredit,
           })
+          // 独立的今日收益行：把「每个账号今天一共加了多少积分」直接摆在面板上，
+          // 不藏在签到文案里。宿主卡片会把 display 原文展示出来。
+          if (c.checkedIn) {
+            windows.push({
+              name: "今日收益",
+              balance: todayCredit,
+              display: `今日 +${todayCredit} 点`,
+              unit: "点",
+              todayCredit,
+              signinReward: reward,
+              taskCredit: Math.max(0, todayCredit - reward),
+              resetsAt: new Date(nextBeijingMidnight()).toISOString(),
+            })
+          }
         }
         return {
           plan: "Web 体验额度",
@@ -1080,6 +1456,7 @@ export const DoubaoAuthPlugin = async () => ({
         // Where the desktop client stands. The claim path can only run inside
         // it, so "signed in but the panel says nothing" is usually this row.
         const diag = await diagnoseClient().catch(() => null)
+        const todayCredit = noteDailyCredit(accountKey, st.totalAmount, st.checkin?.rewardAmount)
         const windows = st.checkin
           ? [
               {
@@ -1096,6 +1473,17 @@ export const DoubaoAuthPlugin = async () => ({
                   ? `已签（连续 ${st.checkin.continuousDays} 天 · 累计 ${st.checkin.totalDays} 天 · 本次 +${st.checkin.rewardAmount}）`
                   : `未签（待领 +${st.checkin.rewardAmount}）`,
               },
+              ...(st.checkin.checkedIn
+                ? [{
+                    name: "今日收益",
+                    balance: todayCredit,
+                    display: `今日 +${todayCredit} 点`,
+                    unit: "点",
+                    todayCredit,
+                    signinReward: st.checkin.rewardAmount || 0,
+                    taskCredit: Math.max(0, todayCredit - (st.checkin.rewardAmount || 0)),
+                  }]
+                : []),
               {
                 name: "任务与奖励",
                 total: 100,
@@ -1147,6 +1535,45 @@ export const DoubaoAuthPlugin = async () => ({
               (attempted ? `（已尝试 ${attempted}，计分 ${earned}）` : "")
             : "待首次扫描（首次签到会自动扫描并领取全部福利）",
         })
+        // Multi-account credential vault. Read-only: no network, no cookie
+        // values, no client switch. This is the row that tells the user the
+        // batch path exists at all.
+        try {
+          const vault = publicAccounts()
+          const host = hostAccountSummary()
+          const active = vault.find((a) => a.active)
+          // The vault is private to this plugin; the app only lists accounts
+          // registered in plugin-auth.json. Show BOTH numbers, so a vault with
+          // two accounts but one app row is visible instead of looking like a
+          // successful multi-account setup.
+          const missing = host.ok ? Math.max(0, vault.length - host.count) : 0
+          windows.push({
+            name: "多账号凭证",
+            // A credential count is not a quota: leave the bar empty rather
+            // than drawing a misleading "100% used" window on the 用量 board.
+            total: 0,
+            used: 0,
+            unit: "个",
+            accountCount: vault.length,
+            hostAccountCount: host.ok ? host.count : null,
+            activeLabel: active?.label ?? "",
+            display: !vault.length
+              ? "未启用多账号凭证库 · 运行 node accounts.mjs import 导入"
+              : `软件账号 ${host.ok ? host.count : "?"} 个 · 凭证库 ${vault.length} 个${active ? ` · 当前 ${active.label}` : ""}` +
+                (missing
+                  ? ` · 有 ${missing} 个未注册进软件，运行 node accounts.mjs sync-host`
+                  : " · accounts.mjs status 查看各账号待领福利"),
+          })
+          if (seen.restoreFailedAt) {
+            windows.push({
+              name: "账号恢复告警",
+              total: 0,
+              used: 0,
+              unit: "",
+              display: `上次自动切换后恢复原账号失败（${seen.restoreFailedAt}），请在豆包客户端确认登录的是你自己的账号`,
+            })
+          }
+        } catch {}
         return {
           plan: "Web 体验额度",
           windows,
@@ -1174,7 +1601,7 @@ export const DoubaoAuthPlugin = async () => ({
           const harvest = async () => {
             const r = await harvestClientCookies()
             if (!r.ok) return { type: "failed", error: r.error }
-            return { type: "success", cookie: r.cookie, uid: r.uid, source: "doubao-desktop" }
+            return resolveSignIn(r.cookie, r.uid, "doubao-desktop")
           }
           if (diag?.stage === "not-installed") {
             // Open the official macOS download page up front so it is ready,
@@ -1194,7 +1621,7 @@ export const DoubaoAuthPlugin = async () => ({
                 }
                 const h = await harvestClientCookies().catch(() => null)
                 if (!h?.ok) return { type: "failed", error: h?.error ?? "安装成功但未读到登录凭证，请在客户端登录后重试" }
-                return { type: "success", cookie: h.cookie, uid: h.uid, source: "doubao-desktop" }
+                return resolveSignIn(h.cookie, h.uid, "doubao-desktop")
               },
             }
           }
@@ -1250,7 +1677,7 @@ export const DoubaoAuthPlugin = async () => ({
             async callback() {
               const r = await launchBrowserLogin()
               if (!r.ok) return { type: "failed", error: r.error }
-              return { type: "success", cookie: r.cookie, uid: r.uid, source: "doubao-web" }
+              return resolveSignIn(r.cookie, r.uid, "doubao-web")
             },
           }
         },
@@ -1284,4 +1711,18 @@ export const _internal = {
   fetchDoubaoStatus,
   claimableCredit,
   diffClaims,
+  // Exported for the sign-in persistence regression test. Not a module-level
+  // export: check.mjs treats every exported function as an OpenCode plugin.
+  signInResult,
+  // Pure helpers for the model-list fallback contract (official doubao-work
+  // parity). Kept off the module's top-level exports for the same reason.
+  fellBackModels,
+  modelsForMenu,
 }
+
+// The OpenCode 1.x entry: opencode.mjs re-exports only this default, because
+// 1.x refuses a main whose exports include anything but plugins (`_internal`
+// above is an object and would be rejected). magpie's host reads a default
+// function the same way it reads a named one (host.js servers()), so the
+// plugin behaves identically either way.
+export default DoubaoAuthPlugin

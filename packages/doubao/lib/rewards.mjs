@@ -73,7 +73,12 @@ function scanCards() {
   for (const el of document.querySelectorAll("[data-reward-code]")) {
     const code = el.getAttribute("data-reward-code")
     if (!code) continue
-    const btn = el.querySelector("button, [role=button]")
+    // Milestone tiers put data-reward-code ON the <button> itself (e.g.
+    // <button data-reward-code="points_milestone_2000" aria-label="额外领 500 点额度">),
+    // whereas task cards wrap a child button. Support both shapes.
+    const btn = /^(?:BUTTON|role)$/i.test(el.tagName) || el.getAttribute("role") === "button"
+      ? el
+      : el.querySelector("button, [role=button]")
     const text = norm(el.textContent)
     const r = el.getBoundingClientRect()
     out.push({
@@ -101,9 +106,13 @@ async function clickTargetFor(arg) {
   const norm = (t) => (t || "").replace(/\s+/g, " ").trim()
   const card = document.querySelector(`[data-reward-code="${code}"]`)
   if (!card) return { ok: false, reason: "card-missing" }
-  const btn = card.querySelector("button, [role=button]")
+  // Milestone tiers carry data-reward-code on the button itself; task cards
+  // carry it on a wrapper with a child button. Handle both.
+  const btn = /^BUTTON$/i.test(card.tagName) || card.getAttribute("role") === "button"
+    ? card
+    : card.querySelector("button, [role=button]")
   if (!btn) return { ok: false, reason: "no-button" }
-  const label = norm(btn.textContent)
+  const label = norm(btn.getAttribute("aria-label") || btn.textContent)
   if (btn.disabled || btn.getAttribute("aria-disabled") === "true") return { ok: false, reason: "disabled", label }
   if (!re.test(label)) return { ok: false, reason: "not-claimable", label }
   const cs = getComputedStyle(btn)
@@ -215,6 +224,24 @@ export async function claimRewards(opts = {}) {
           await session.navigate(activity).catch(() => {})
           await sleep(3000)
         }
+      }
+
+      // Multi-account guard. claimRewards reloads the page above; if that
+      // reload drifted the session to another account, the caller can re-assert
+      // the target jar here and refuse to click. Without this, a batch
+      // check-in could credit whichever account the client fell back to.
+      if (typeof opts.assertAccount === "function") {
+        const verdict = await opts.assertAccount(session)
+          .catch((e) => ({ ok: false, error: String(e?.message ?? e) }))
+        if (verdict && verdict.ok === false) {
+          result.error = verdict.error ?? "account-guard-failed"
+          result.lastError = result.error
+          // Structured, so the sweep can escalate it into a failed report
+          // instead of quietly turning it into "nothing left to claim".
+          result.accountGuard = { ok: false, error: result.error }
+          return result
+        }
+        if (verdict?.reasserted) result.accountReasserted = true
       }
 
       // Wait (best effort) for the reward cards to render.

@@ -163,6 +163,29 @@ describe("auth.checkin", () => {
     expect(got.filter((g) => g.path.includes("/checkin"))).toHaveLength(0)
   })
 
+  // The host paints `message` in red in the account panel. An account that
+  // ALREADY signed in must never show "签到失败" just because a milestone is
+  // still settling or the client is on another account (2026-11-18 screenshot).
+  test("a signed day with pending credit is a positive done, never a red failure", async () => {
+    const h = await hooks()
+    await h.config({ provider: { doubao: { autoCheckin: true } } })
+    answer = (req, url) => {
+      if (url.pathname.includes("/detail/")) return Response.json(detail({
+        checkedIn: true, days: 5, credits: 3000,
+        milestones: [
+          { campaign_code: "points_milestone_2000", task_kind: "points_milestone", task_status: 2, milestone_threshold: 2000, reward_summaries: [{ reward_amount: 500 }], title: "累计 2000 点额度" },
+        ],
+      }))
+      throw new Error("checkin must not be posted when the day is already signed")
+    }
+    const r = await h.auth.checkin(auth())
+    expect(r.outcome).toBe("done")
+    expect(r.streak).toBe(5)
+    expect(r.message).not.toContain("失败")
+    expect(r.message).toContain("今天已签到")
+    expect(r.pendingCredit).toBe(500) // kept as a soft field, not a red error
+  })
+
   // The page's reward cards carry data-reward-code, and the detail API's
   // campaign_code is the same string (verified live 2026-11-02). Keeping the
   // code on the parsed milestone is what lets the claim engine target that
@@ -183,9 +206,11 @@ describe("auth.checkin", () => {
     expect(_internal.claimableCredit(st)).toBe(200)
   })
 
-  // "已签到" must not settle the day when credit is already earned and only
-  // waits to be collected — that would silently drop the grant until tomorrow.
-  test("a signed day with an unclaimed milestone stays open and goes to the client", async () => {
+  // "已签到" must not be painted as a failed check-in when credit is merely
+  // waiting to be collected — but it must ALSO not settle the day, or the
+  // unclaimed grant would be silently dropped until tomorrow. So: positive
+  // `done` message, pending credit in a soft field, no `until`.
+  test("a signed day with an unclaimed milestone is a positive done but stays retryable", async () => {
     const h = await hooks()
     answer = () => Response.json(detail({
       checkedIn: true,
@@ -195,11 +220,11 @@ describe("auth.checkin", () => {
       ],
     }))
     const r = await h.auth.checkin(auth())
-    expect(r.outcome).not.toBe("done")
-    // Earned-but-uncollected credit is never written off: the answer stays
-    // retryable until the client is reachable (or the daily cap is reached).
-    expect(r.outcome).toBe("failed")
-    expect(r.message).toContain("客户端")
+    expect(r.outcome).toBe("done")
+    expect(r.message).not.toContain("失败")
+    expect(r.pendingCredit).toBe(200)
+    // Earned-but-uncollected credit is never written off: no settle, so the
+    // host keeps retrying until the client is reachable.
     expect(r.until).toBeUndefined()
   })
 
@@ -325,6 +350,28 @@ describe("auth.usage", () => {
     answer = () => Response.json(detail({ checkedIn: false }))
     const u = await h.auth.usage(auth())
     expect(u.windows.find((w) => w.name === "今日签到").used).toBe(0)
+    // No 今日收益 row until the day is actually signed in.
+    expect(u.windows.some((w) => w.name === "今日收益")).toBe(false)
+  })
+
+  test("a signed day carries a dedicated 今日收益 row with the check-in reward as a floor", async () => {
+    // Baseline is seeded at the post-checkin total (credits 1200), so the raw
+    // ledger delta is 0 — but the sign-in itself earned 200 today. The panel
+    // must show +200, not +0, and expose the split.
+    const h = await hooks()
+    answer = () => Response.json(detail({ checkedIn: true, credits: 1200 }))
+    const u = await h.auth.usage(auth())
+    const earn = u.windows.find((w) => w.name === "今日收益")
+    expect(earn).toBeTruthy()
+    expect(earn.todayCredit).toBeGreaterThanOrEqual(200)
+    expect(earn.signinReward).toBe(200)
+    expect(earn.display).toContain("今日 +")
+    expect(earn.unit).toBe("点")
+    // The 今日签到 row must not show a competing smaller "今日 +N" figure —
+    // it now reports the check-in reward itself (本次 +200).
+    const sign = u.windows.find((w) => w.name === "今日签到")
+    expect(sign.display).toContain("本次 +200")
+    expect(sign.display).not.toContain("今日 +")
   })
 
   test("a dead session is reported, never thrown", async () => {
@@ -430,6 +477,41 @@ describe("config and provider", () => {
     expect(cfg.provider.doubao.models["doubao-auto"]).toBeDefined()
   })
 
+  test("autoSwitchAccounts falls back to the persisted options file", async () => {
+    const { writeFileSync } = await import("node:fs")
+    const optsFile = join(stateDir, "options.json")
+    writeFileSync(optsFile, JSON.stringify({ autoSwitchAccounts: true }))
+    const prev = process.env.MAGPIE_DOUBAO_OPTIONS
+    process.env.MAGPIE_DOUBAO_OPTIONS = optsFile
+    try {
+      const h = await hooks()
+      const cfg = { provider: {} }
+      await h.config(cfg)
+      // With no host value, the options file turns it on (no UI toggle exists).
+      expect(cfg.provider.doubao.autoSwitchAccounts).toBe(true)
+    } finally {
+      if (prev === undefined) delete process.env.MAGPIE_DOUBAO_OPTIONS
+      else process.env.MAGPIE_DOUBAO_OPTIONS = prev
+    }
+  })
+
+  test("an explicit host false beats the options file", async () => {
+    const { writeFileSync } = await import("node:fs")
+    const optsFile = join(stateDir, "options-false.json")
+    writeFileSync(optsFile, JSON.stringify({ autoSwitchAccounts: true }))
+    const prev = process.env.MAGPIE_DOUBAO_OPTIONS
+    process.env.MAGPIE_DOUBAO_OPTIONS = optsFile
+    try {
+      const h = await hooks()
+      const cfg = { provider: { doubao: { autoSwitchAccounts: false } } }
+      await h.config(cfg)
+      expect(cfg.provider.doubao.autoSwitchAccounts).toBe(false)
+    } finally {
+      if (prev === undefined) delete process.env.MAGPIE_DOUBAO_OPTIONS
+      else process.env.MAGPIE_DOUBAO_OPTIONS = prev
+    }
+  })
+
   test("the model list is a hook, so it can follow the client", async () => {
     const h = await hooks()
     // It used to be the static MODELS object. It is a hook now because the
@@ -451,5 +533,43 @@ describe("config and provider", () => {
       expect(m.modalities.input).toEqual(["text"])
       expect(m.cost).toBeDefined()
     }
+  })
+})
+
+describe("safe defaults on a fresh install", () => {
+  test("claiming already-earned credit stays on, driving tasks stays off", async () => {
+    const h = await hooks()
+    const cfg = {}
+    await h.config(cfg)
+    const p = cfg.provider.doubao
+    expect(p.autoCheckin).toBe(true)
+    expect(p.autoTasks).toBe("off")
+    expect(p.autoTasksDaily).toBe("off")
+    // Switching the live GUI is disruptive: it is strictly opt-in.
+    expect(p.autoSwitchAccounts).toBe(false)
+  })
+
+  test("an unknown task mode degrades to off, never to the aggressive mode", async () => {
+    const h = await hooks()
+    const cfg = { provider: { doubao: { autoTasks: "everything", autoTasksDaily: 42 } } }
+    await h.config(cfg)
+    // config normalises the module-level mode; the explicit values themselves
+    // are still visible to the host, but no sweep will ever receive "full".
+    const p = cfg.provider.doubao
+    expect(p.autoTasks).not.toBe("full")
+    expect(p.autoTasksDaily).not.toBe("full")
+  })
+
+  test("the owner can still opt in explicitly", async () => {
+    const h = await hooks()
+    const cfg = { provider: { doubao: { autoTasks: "probe", autoTasksDaily: "full" } } }
+    await h.config(cfg)
+    expect(cfg.provider.doubao.autoTasks).toBe("probe")
+    expect(cfg.provider.doubao.autoTasksDaily).toBe("full")
+    // config() writes module-level state shared by this test process; put it
+    // back so a later file never inherits an aggressive mode.
+    const back = {}
+    await h.config(back)
+    expect(back.provider.doubao.autoTasks).toBe("off")
   })
 })

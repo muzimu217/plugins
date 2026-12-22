@@ -2,7 +2,7 @@
 // client is signed in to the account asking for it.
 
 import { describe, expect, test } from "bun:test"
-import { checkClientAccount } from "./lib/account-guard.mjs"
+import { checkClientAccount, checkClientIdentity } from "./lib/account-guard.mjs"
 
 describe("checkClientAccount", () => {
   test("the same uid may claim", () => {
@@ -39,5 +39,32 @@ describe("checkClientAccount", () => {
     const v = checkClientAccount("a", "b")
     expect(v.message).toContain("切换登录")
     expect(v.message).toContain("Cookie")
+  })
+})
+
+describe("checkClientIdentity (session fingerprints)", () => {
+  test("matching fingerprints allow the claim", () => {
+    expect(checkClientIdentity("abcdef123456", "abcdef123456").ok).toBe(true)
+  })
+
+  test("different fingerprints are refused and point at the multi-account paths", () => {
+    const v = checkClientIdentity("aaaaaaaaaaaa", "bbbbbbbbbbbb")
+    expect(v.ok).toBe(false)
+    expect(v.code).toBe("client-account-mismatch")
+    expect(v.message).toContain("autoSwitchAccounts")
+    expect(v.message).toContain("accounts.mjs checkin-all")
+    expect(v.message).toContain("Cookie")
+  })
+
+  test("a numeric passport uid and a hex uid_tt are NOT compared as strings", () => {
+    // The old guard compared these and produced a false mismatch for the same
+    // account. The fingerprint guard is only ever called with hashes.
+    expect(checkClientIdentity("7693903615005885994", "7693903615005885994").ok).toBe(true)
+  })
+
+  test("missing evidence on either side is not a mismatch", () => {
+    expect(checkClientIdentity("", "abcdef").ok).toBe(true)
+    expect(checkClientIdentity("abcdef", "").ok).toBe(true)
+    expect(checkClientIdentity(null, undefined).ok).toBe(true)
   })
 })

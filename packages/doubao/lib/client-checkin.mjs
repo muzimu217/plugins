@@ -92,13 +92,29 @@ export class CdpSession {
     return () => this.events.get(method)?.delete(cb)
   }
 
-  send(method, params = {}) {
+  // `timeoutMs` is opt-in. The switch/restore path uses it: a CDP command that
+  // never answers would otherwise leave the client on the wrong account with
+  // no way to roll back (the surrounding finally would never run).
+  send(method, params = {}, timeoutMs = 0) {
     const id = ++this.id
     const payload = JSON.stringify({ id, method, params })
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject })
-      if (this.closed) { this.pending.delete(id); reject(new Error("CDP session closed")) }
-      else if (this.ws.readyState === 1) this._sendRaw(payload)
+      let timer = null
+      const finish = (fn, value) => { if (timer) clearTimeout(timer); fn(value) }
+      this.pending.set(id, {
+        resolve: (v) => finish(resolve, v),
+        reject: (e) => finish(reject, e),
+      })
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => {
+          if (this.pending.delete(id)) reject(new Error(`CDP ${method} timed out after ${timeoutMs}ms`))
+        }, timeoutMs)
+      }
+      if (this.closed) {
+        this.pending.delete(id)
+        if (timer) clearTimeout(timer)
+        reject(new Error("CDP session closed"))
+      } else if (this.ws.readyState === 1) this._sendRaw(payload)
       else this.queue.push(payload)
     })
   }
@@ -122,8 +138,8 @@ export class CdpSession {
   // document.cookie (the JS sandbox) is forbidden from seeing. This is what
   // makes the "harvest credentials from the local client" account-add path
   // work without a manual paste.
-  async getCookies(urls = []) {
-    const { cookies } = await this.send("Network.getCookies", urls.length ? { urls } : {})
+  async getCookies(urls = [], timeoutMs = 0) {
+    const { cookies } = await this.send("Network.getCookies", urls.length ? { urls } : {}, timeoutMs)
     return Array.isArray(cookies) ? cookies : []
   }
 

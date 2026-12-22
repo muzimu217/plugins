@@ -8,6 +8,17 @@ Uses a signed-in `doubao.com` web account for three things:
   on the table, on magpie's 用量 board;
 - the credits that are **already earned are claimed for you, automatically** —
   the daily sign-in *and* every reached milestone tier — see 签到与奖励 below.
+  Driving campaign tasks to *earn new* +100 credit is a separate feature and is
+  **off by default** (see [Usage boundary](#usage-boundary-and-disclaimer)).
+
+> **Purpose and permitted use.** This is an independent, unofficial project for
+> personal learning, technical discussion and research, intended for use on
+> **your own accounts on your own machine**. It is **not** a tool for farming
+> accounts, bulk sign-ins or running a service for other people's accounts.
+> The package is distributed under the repository's [MIT license](../../LICENSE);
+> a permissive code license says nothing about whether a platform permits this
+> kind of automation, so check Doubao's terms of service yourself. It is not
+> affiliated with or endorsed by ByteDance or Doubao.
 
 ## Sign in
 
@@ -76,6 +87,21 @@ The `pc/agent-explore` page pays out in three ways, and the plugin collects
 
 `任务与奖励` also shows up on the board: `累计 900 点 · 待领 200 点 ·
 4 个任务可做（各 +100） · 再积累 1100 点解锁 +500`.
+
+**面板上的「今日已签到 +N / 今日收益」**：用量卡片按账号明确展示当天的签到奖励
+与收益合计，不再把待领奖励拼成一串红色报错。`usage` 返回三个相关行：
+
+- `今日签到`：`已签（连续 N 天 · 本次 +200 点）` —— 与卡片底部绿色徽章
+  `今日已签到 +200` 同一口径（数字取签到奖励 `rewardAmount`）；
+- `今日收益`（独立行）：`今日 +N 点`，附 `todayCredit` / `signinReward` /
+  `taskCredit` 结构化字段，直接回答「这个账号今天一共加了多少积分」；
+- 签到已完成但仍有待领里程碑时，`message` 仍是正向的
+  `今天已签到 · 今日已累计 +N 点 · M 点待客户端结算后自动领取`，待领金额放软字段
+  `pendingCredit`，宿主不会把成功的签到涂红。
+
+今日收益至少包含当天的签到奖励：账本基线若恰好建立在宿主自动签到之后，插件读到的
+增量会漏掉这笔，显示时用签到奖励兜底，避免出现「签到 +200、今日却 +50」这种
+自相矛盾的数字。
 
 Why the desktop client and not a request or a web page: the claim endpoint
 (`POST /alice/ug/campaign/landing/checkin`) still exists and is still called by
@@ -269,15 +295,24 @@ DOUBAO_AUTO_CHECKIN=0        # disable the built-in claim engine; checkin() then
                              # just reports ineligible and points you to the client
 DOUBAO_CLIENT_AUTOLAUNCH=0   # attach only: never launch or restart the client
 DOUBAO_CDP_PORT=9334         # if 9333 is taken by something else
-DOUBAO_FIRST_RUN_TASKS=off   # install sweep: off | probe | full (default)
+DOUBAO_FIRST_RUN_TASKS=off   # install sweep: off (DEFAULT) | probe | full
+DOUBAO_AUTO_SWITCH=1         # opt in: let checkin() switch the local client to
+                             # the account asking for it, then restore it
+MAGPIE_DOUBAO_ACCOUNTS=/path # override the multi-account vault location
 ```
 
-`DOUBAO_FIRST_RUN_TASKS` only shapes the **first** sweep:
+`autoSwitchAccounts` 默认为 `false`。即便开启，切换也只发生在 `checkin()` 被
+调用、且会话指纹确实不一致时；切换失败或验证失败都不会走到点击那一步。
+
+`DOUBAO_FIRST_RUN_TASKS` only shapes the **first** sweep. Both this and the
+later-check-in knob (`autoTasksDaily`) **default to `off`**, so a fresh install
+claims credit that is already earned but never runs tasks to earn new credit.
 `off` claims and lists, `probe` tries one task to learn whether the path credits
 at all, `full` drives every drivable task (capped by `DOUBAO_MAX_TASK_TURNS`,
-default 99) and each turn is cut the moment its task flips to 可领取. Later
-sweeps use the `autoTasksDaily` setting, which defaults to `full` — the sweep
-only ever drives tasks still at status 1, so a drained campaign costs nothing.
+default 99) and each turn is cut the moment its task flips to 可领取. Turning
+either one on is an explicit decision by the account owner; an unknown value
+degrades to `off`, never to `full`. Claiming earned credit (`autoCheckin`) stays
+on independently of these switches.
 
 ### Outcomes
 
@@ -392,62 +427,370 @@ healthy client look "not reachable" / "no debuggable page target", and it is why
 
 ## Models
 
-The list is **read from the desktop client's own model menu**, so whatever
-Doubao offers is what magpie lists — a model added upstream shows up without a
-plugin release. One real read (2026-11-14) returned ten:
+The list comes from the client's own action-bar catalog —
+`POST /alice/slot/action_bar_v3/brief_list`, the same call the model dropdown
+renders from. It needs only the account cookie: no window, no CDP, no menu to
+open. One real read (2026-11-14) returned ten base models:
 
-| id | the row it came from |
-|---|---|
-| `doubao-auto` | 自动 |
-| `doubao-2.1-lite` | 豆包 2.1 Lite |
-| `doubao-2.1-pro` | 豆包 2.1 Pro (shows as 升级 on a 体验套餐 account) |
-| `deepseek-v4.1-flash` | DeepSeek V4.1 Flash |
-| `deepseek-v4-pro` | DeepSeek V4 Pro |
-| `kimi-k3.1-pro` | Kimi K3.1 Pro |
-| `kimi-k3.1-pro-fast` | Kimi K3.1 Pro 高速 |
-| `kimi-k3` | Kimi K3 |
-| `glm-5.3` | GLM 5.3 |
-| `glm-5.3-flash` | GLM 5.3 Flash |
+| id | name | `model_item_key` |
+|---|---|---|
+| `doubao-auto` | 自动 | `9` |
+| `doubao-2.1-lite` | 豆包 2.1 Lite | `seed-lite-7b` |
+| `doubao-2.1-pro` | 豆包 2.1 Pro | `5` |
+| `deepseek-v4.1-flash` | DeepSeek V4.1 Flash | `person-deepseek-v4-1-flash-261017` |
+| `deepseek-v4-pro` | DeepSeek V4 Pro | `person-deepseek-v4-pro-ga-260813` |
+| `kimi-k3.1-pro` | Kimi K3.1 Pro | `person-kimi-k3-1-pro-261111` |
+| `kimi-k3.1-pro-fast` | Kimi K3.1 Pro 高速 | `person-kimi-k3-1-pro-highspeed-261111` |
+| `kimi-k3` | Kimi K3 | `person-kimi-k3-261111` |
+| `glm-5.3` | GLM 5.3 | `person-glm-5-3-261111` |
+| `glm-5.3-flash` | GLM 5.3 Flash | `person-glm-5-3-flash-261111` |
 
 Each row also gets a `-deep` sibling (`doubao-auto-deep`, …): 深度思考 is a
-property of a request, not a row in the menu, and the base id keeps the normal
-reply.
+property of one request (`option.need_deep_think`), not a row in the menu, so
+the base id keeps the normal reply.
 
-**How it is read.** Attach over CDP, click the model pill, read the open menu's
-leaf rows, press Escape. Rows that are actions, submenus or price tags
-(`推理强度`, `更多`, `0.65x`, `限时优惠`) are dropped. The result is cached in
-`~/.config/magpie/doubao-models.json` and re-read at most once every six hours,
-because opening that menu moves the user's window and magpie asks for the list
-on every provider listing.
+**Switching is real, and it is per conversation.** The client's own
+`/chat/completion` body carries no model at all — captured, and it is why
+writing a model into the chat payload changed nothing. The model lives on the
+conversation and is written with `POST /im/conversation/modify`
+(`cmd: 1114` + `model_item_key` + `mode_id` + `reasoning_effort`), which answers
+`status_code 0 / modify success`; the same conversation then reads back with that
+key from `/im/chain/recent_conv`. So before each turn the plugin compares the
+wanted key with the one this account last bound and writes only when it changed.
 
-**Three fallbacks, so the provider is never empty**: a fresh cache; then the
-last good cache when a re-read fails; then the static table (`doubao-auto`,
-`doubao-2.1-lite`, `doubao-2.1-pro`, `doubao-2.1-pro-deep`). A models hook has
-20 seconds before the host gives up, so the read abandons inside nine.
+Two consequences worth knowing:
 
-Honest limitation: the ids and `model_item_key` values were reverse-engineered
-from the client's control-plane traffic (`mode_switch/report`,
-`thinkmode_memory_report`) — `bot_id` is constant (`7338286299411103781`) across
-every consumer model and does **not** pick one. The web
-`/samantha/chat/completion` endpoint ignores per-message model selection (a
-bogus key still returns 200 on that constant `bot_id`), so the model in practice
-is the account / conversation default. `reasoning` is real: it drives
-`completion_option.use_deep_think`, so a `-deep` model genuinely thinks harder
-even when the base name does not change the server-side model.
+* the first turn of a brand-new conversation is answered by whatever the account
+  already had, because there is no conversation to bind yet; every turn after it
+  follows the chosen model;
+* a binding survives between turns, so a steady agent does not pay an extra
+  request per message — only per model change.
 
-## 多账号 (several accounts)
+`bot_id` stays constant (`7338286299411103781`) across every model; it is not
+what selects one. `reasoning` is real either way: it drives
+`completion_option.use_deep_think`.
 
-Add each account separately; each keeps its own cookie, so the usage card, the
-balance and chat are per account. magpie keys them `doubao`, `doubao#xxxxxx`,
-and this plugin answers `usage`/`checkin` per account because every hook gets
-that account's auth.
+**Fallbacks, so the provider is never empty**: the HTTP catalog first; then the
+client's menu over CDP (cached six hours, for when no cookie is available); then
+the static table, which now carries the same real keys. A models hook has 20
+seconds before the host gives up. The hook reads the account cookie from the
+host's second argument (`models(_provider, { auth })`); when that argument is
+absent it degrades to the CDP menu and then the static table, never an empty
+provider. 与旧版只读 CDP 不同，HTTP 目录会发出一次带该账号 Cookie 的出站请求，
+宿主频繁列模型时请注意这一点。运行环境需要 Node ≥ 19（全局 `crypto.randomUUID`）。
 
-One thing cannot be per account: **the desktop client is signed in to one
-account at a time**, and claiming has to click inside it. So a claim only runs
-when the client's uid matches the account asking for it. Otherwise the plugin
-says which account the client is on and claims nothing — clicking would credit
-the other one. Reading and chatting keep working for every account, because
-those use the account's own cookie.
+## 多账号：凭证管理、本机切换、批量签到
+
+这里有**两套账号库，别混为一谈**：
+
+| | 位置 | 谁在用 | 作用 |
+|---|---|---|---|
+| **Magpie 原生账号** | `~/.config/magpie/plugin-auth.json` 里的 `doubao` / `doubao#xxxxxx` 键 | 软件 UI、`usage` / `getInfo` / 对话 | **软件里显示的账号行就是这些键**，由宿主按 `#` 前缀枚举 |
+| **插件私有凭证库** | `~/.config/magpie/doubao-accounts.json` | 只有 `accounts.mjs` 和批量签到编排器 | 保存多个 Cookie jar，用于「逐个切换本机客户端 → 领取 → 恢复」 |
+
+`usage` / `getInfo` / 对话本来就是每账号独立（各自的 Cookie）。**凭证库再大也不会
+让软件多出一行账号**：宿主不读它。所以必须有 `sync-host` 把凭证库里的账号注册成
+Magpie 原生键。另一件缺的能力是「签到必须在客户端里点，而客户端一次只登录一个
+账号」硬约束下的**本机账号切换**。两件现在都实现了。
+
+实测踩过的另一个坑：插件的两个自动登录方法原先返回 `{type:"success", cookie,
+uid}`，而宿主 `host.js` 的 `save()` 只持久化带 `refresh` 或 `key` 的结果 —— 在软件里
+点「添加另一个账号」看起来成功，实际上什么都没写进去，账号数永远是 1。现在登录
+结果同时带 `refresh` / `access` / `expires` / `key` / `metadata.cookie` /
+`accountId` / `uid`，宿主会正常落盘，且 `accountId` 与 `sync-host` 一致，重复登录
+同一账号会被宿主的 `settle()` 合并而不是多出一行。
+
+> **显示名不再是随机编码**：早期版本把账号显示名写成 `豆包 <8 位指纹十六进制>`，
+> 用户在软件里看到的是一串随机码而不是自己取的昵称。现在登录（以及 `sync-host`）
+> 会先从 `https://accounts.doubao.com/passport/account/info/v2/`（注意**不是**
+> `www.doubao.com`，后者回「非法应用」）取真实昵称 `data.name`（退路 `screen_name`），
+> 取不到才退回指纹标签。网络全 best-effort，失败也不影响登录。手动刷新：
+> `node accounts.mjs refresh-names`，再 `sync-host` 即可让软件里显示真实昵称。
+> 真机（2026-11-15）：两账号分别为「用户720321」「木长沙」，回读校验通过。
+
+### 为什么必须切换客户端
+
+签到活动硬锁在豆包电脑客户端的 webview 里（网页只显示「去下载」，裸 POST 返回
+`710010702`）。客户端一次只登录一个账号，所以给账号 B 签到之前，必须先把客户端
+切到 B，否则那一下「立即领取」会把奖励记到当前登录的 A 头上。
+
+早期版本用 `uid` 比对来拦截这种误领，实测是**错的**：客户端的 `uid_tt` 是 32 位
+十六进制，而宿主 `auth.uid` 往往是数字 passport uid，同一个人也会被判成两个账号
+（2026-11-14 实测）。现在改用**会话指纹**：只锚定一个稳定的 `sessionid`
+（缺失时退到 `sessionid_ss` / `uid_tt` / `sid_tt`），取 SHA-256 前 24 位。
+刻意**不**哈希整组身份 Cookie —— `sid_guard` / `sid_tt` / `multi_sids` /
+`msToken` / csrf 会在 reload 时轮换，而手工粘贴的 Cookie 集合又往往比 CDP 读回的
+jar 少几项，哈希整组会把同一个账号误判成两个。单锚点在宿主存储、粘贴的 Cookie、
+CDP 读回的 jar 三种形态之间一致，且不含明文，可以安全地写进日志。
+
+### 凭证库 `accounts.mjs`
+
+独立文件 `~/.config/magpie/doubao-accounts.json`（可用
+`MAGPIE_DOUBAO_ACCOUNTS` 覆盖），权限 `0600`、临时文件 + rename 原子写；与宿主的
+`plugin-auth.json` 分开，避免互相覆盖。每条记录是「标签 / uid / 完整 Cookie jar /
+会话指纹 / 来源 / 上次结果」，重复添加同一会话会更新而不是产生第二条。所有输出
+都走脱敏视图，**从不打印 Cookie 值**。
+
+```sh
+node accounts.mjs list                          # 脱敏表格：标签、id、指纹、active
+node accounts.mjs import                       # 从 magpie 的 plugin-auth.json 导入全部 doubao* 条目
+node accounts.mjs add --from-client --label 客户端当前账号
+node accounts.mjs add --label 小号 --cookie 'sessionid=…; sid_tt=…; uid_tt=…'
+node accounts.mjs remove 小号
+node accounts.mjs active 小号                   # 查看 / 设置默认账号
+node accounts.mjs sync-host --dry-run          # 预演：会新增/更新哪些宿主账号键
+node accounts.mjs sync-host                    # 写入 plugin-auth.json，让软件列出全部账号
+```
+
+### 让软件显示两个账号：`sync-host`
+
+```sh
+node accounts.mjs sync-host --dry-run   # 只读预演，不写任何文件
+node accounts.mjs sync-host             # 真正注册
+```
+
+它按**会话指纹**把凭证库里的每个账号对应到宿主的 `doubao` / `doubao#<指纹前 8 位>`
+键（已存在的就复用并刷新 Cookie，不产生重复行），只改 `doubao*` 键，其它 provider
+的条目逐字节保留。写入前备份 `plugin-auth.json` 到同目录（`.bak-<时间戳>`，`0600`），
+用宿主同款 `plugin-auth.json.lock` 独占锁并在锁内重读，临时文件 + rename 原子写，
+文件权限 `0600`，全程输出脱敏。宿主按文件 mtime 自动失效缓存并重新枚举账号，
+**不需要重启软件**；`getInfo` 的「多账号凭证」行会同时显示「软件账号 N 个 ·
+凭证库 M 个」，两者不等时提示运行 `sync-host`。
+
+真机验证（2026-11-15）：`1 → 2` 个 `doubao*` 键，`logins.json` 自动出现两条
+`plugin:doubao` 记录；两个账号分别用各自 Cookie 只读查到 4250 点与 600 点（后者
+待领 200 点、6 个任务可做）；其它 19 个 provider 与备份完全一致。
+
+`status` 是**纯只读**的多账号盘点：用每个账号自己的 Cookie 直接查 detail 接口，
+逐个列出今日是否已签、累计额度、待领奖励（签到 / 里程碑 / 已完成待领取的任务）
+和「去完成」的待做任务。不切换客户端、不点击、不消耗额度 —— 这正是「换了个
+账号，还有一堆福利任务没领」时该先看的一屏。
+
+```sh
+node accounts.mjs status
+```
+
+### 互动任务：自动打开「去完成」（`lib/task-interact.mjs`、`tasks-open`）
+
+`pc/agent-explore` 上除签到/里程碑外，还有 6 个「去完成」的互动任务（每日工作
+任务、选工作领域、整理文档、生成表格、生成 PPT、定时提醒）。同样只能在客户端
+webview 里点。这里踩到一个关键坑：**这些「去完成」按钮只认原生的
+`element.click()`；用 `Input.dispatchMouseEvent` 在按钮中心派发鼠标事件不会打开
+模板选择器**（而 `立即领取` 那种奖励按钮坐标点击是有效的，两条路径不同）。现在
+用原生 `.click()` 打开任务与选择器：
+
+```sh
+node accounts.mjs tasks-open                       # 逐个打开所有互动任务的选择器
+node accounts.mjs tasks-open pc_task_generate_ppt_v2   # 只开某个
+```
+
+真机（2026-11-15）已验证：`.click()` 能打开每个任务的「去完成」并弹出对应模板
+（如 PPT → 一键生成趣味历史课件 / 部门团建攻略 PPT / 制作月度项目复盘汇报…；
+文档 → 按评审要求整理论文格式 / 生成可直接使用的汇报模板…），`tasks-open` 报告
+`opened:true` 与选中的模板名。
+
+**补充（2026-11-16）**：选中模板并不是「跳转失败」——它会把对应提示词**灌进主对话
+窗口的输入框**（例如文档模板会填入「根据我上传的评审格式要求排版这份 Word…」）。真正的
+最后一跳是在主对话窗口里**发送**这条提示词，`tasks-complete` 已自动完成（见下节）。单纯
+`tasks-open` 只做「打开」，不发对话、不消耗额度、不代领奖励。
+
+**全自动完成（实测 2026-11-15 ~ 11-16）**：`tasks-complete` 把 6 个互动任务都推进到
+「已完成」并领取：
+
+- **选择工作领域**：页面内勾选 → 确定 → 领奖励，**+100 到账**。
+- **文档 / 表格 / PPT / 定时提醒 / 每日工作任务**：去完成 → 选模板 → 提示词灌进主对话
+  窗口 → 发送 → 任务翻成「待领取」→ 领取。
+
+```sh
+node accounts.mjs tasks-complete                     # 完成全部 6 个互动任务并顺带领取
+node accounts.mjs tasks-complete --field 效率工具     # 指定勾选的领域
+node accounts.mjs tasks-claim                        # 只对已「领奖励」的任务做轮询领取
+node accounts.mjs tasks-claim --gap 20000 --attempts 12   # 自定义轮询间隔/次数
+```
+
+**领取有服务端结算延迟（2026-11-16 实测修正）**：卡片显示「领奖励」时，领取接口可能
+仍返回 `biz_error「当前暂不符合领取条件」`；隔一段时间（数十秒到数分钟）再点，就会返回
+`{"biz_error":{"code":0,"message":"领取成功"},"task_status":3}`。所以**不能把一次被拒
+当成「不可领」**：`claimRewardPolling` 按 `--gap`（默认 15s）轮询 `--attempts`（默认 8）
+次，`tasks-complete` 跑完还会自动做一次收尾扫描领取。实测 4 项一次性 **+350**
+（2400 → 2750 点）。
+
+`tasks-claim` 的可领任务是从页面 `[data-reward-code]` 卡片的按钮文案**动态发现**的，
+不是写死的列表——官方以后新增任务无需改代码。
+
+**关键规律（实现依据）**：「去完成 / 选模板 / 领奖励 / 发送」全部只认原生
+`element.click()`；坐标派发鼠标事件一律无效（这也是现成 `claimRewards` 坐标点击
+领不到这类任务奖励的原因）。
+
+
+
+### 每日自动巡检（`tasks-daily`，动态发现 + 双账号）
+
+活动页的任务列表**每天刷新**，官方以后还会新增任务。所以巡检不写死任务 code，而是
+每天从豆包 detail 接口现读任务列表，按 `status` 与类型决定动作：
+
+- `status=1` 且可驱动（勾选类 / 生成类 / 新出现的 `pc_task_*`）→ 自动完成并领取；
+- `status=2` → 轮询领取（服务端有结算延迟，一次被拒不代表不可领）；
+- `c2b_guide`（团队试用）、邀请类 → **跳过**（需真人企业认证，硬点反而有风险）；
+- 里程碑若页面 `aria-disabled=true` → 记为「待结算」，不硬点，交给下次巡检重试。
+
+两个账号**串行**处理（切换客户端 cookie jar → 执行 → 恢复原账号），带跨进程锁，
+结束一定把客户端还原。默认只读预览，加 `--run` 才真正发对话、消耗额度：
+
+```sh
+node accounts.mjs tasks-daily                    # 只读：看每个账号今天要做什么
+node accounts.mjs tasks-daily --run              # 真实执行（两账号切换+完成+领取+恢复）
+node accounts.mjs tasks-daily --run --only 0ef2aa7e   # 只巡检某个账号
+node accounts.mjs tasks-daily --run --gap 12000 --attempts 6   # 领取轮询参数
+```
+
+真机（2026-11-18）：A 账号 6400 → 6450（每日工作任务 +50）、B 账号
+2750 → 3000（+50 任务 +200 签到），团队试用被正确跳过，客户端已恢复。
+以后新增的 `pc_task_*` 任务只要完成方式不变，巡检会自动带上，无需改代码。
+
+### 宿主签到自动切号（`options on`，不消耗额度）
+
+`autoSwitchAccounts` 让宿主每 ~30 分钟触发的 `checkin()` 在「客户端当前登录的是
+另一个账号」时，临时把客户端切到目标账号、领**已赚到的**签到/里程碑奖励、再恢复。
+**这和做任务是两回事，不会消耗额度**：
+
+- `autoSwitchAccounts`（`options on`）：只切号 + 点「签到/领已到账奖励」+ 恢复。
+  奖励本来就已经赚到了（签到 +200、里程碑 +500），切号只是去把它领回来。
+- `autoTasks` / `autoTasksDaily`（默认 `off`）：才会发对话做那 +100 的任务，
+  **这个才消耗额度**。不开就永远不消耗。
+
+Magpie UI 没有这个开关，所以用持久化配置文件（`~/.config/magpie/doubao-options.json`，
+0600），宿主每次加载插件时读取。优先级：宿主显式值 > 该文件 > 内置默认 false。
+
+```sh
+node accounts.mjs options          # 查看当前开关
+node accounts.mjs options on       # 开：每次宿主签到自动切号+领已赚奖励（不消耗额度）
+node accounts.mjs options off      # 关：回到保守路径，只签客户端当前账号
+```
+
+真机（2026-11-21）：客户端在 A 时触发 B 的签到 → 自动切到 B、领「每日签到 +200 +
+里程碑 +500」共 **+700**（3000→3700）、恢复到 A，`outcome=claimed`、
+`clientRestored=true`，全程未发对话。
+
+### 运行日志（`logs`，每次签到/巡检都留痕）
+
+`doubao-state.json` 只保留**最后一次** sweep 摘要，无法回答「昨晚那次签到到底
+干了什么、哪个任务被跳过」。所以每次执行都会往一个**追加式**日志写一行：
+
+- 文件：`~/.config/magpie/doubao-run.log`（0600，JSONL，一行一次执行，只追加不覆盖）；
+- 谁来写：宿主每 ~30 分钟触发的签到 hook、`checkin-all`、`tasks-daily`，每次执行
+  每个账号各一行；
+- 每行含：时间、账号、来源、`outcome`、是否已签、今日积分、累计、待领积分、
+  **待完成任务清单**、message。任务没完成也照记，方便排查。
+
+```sh
+node accounts.mjs logs                      # 最近 25 条，新的在前
+node accounts.mjs logs --limit 100           # 看更多
+node accounts.mjs logs --account 木长沙       # 只看某个账号
+node accounts.mjs logs --day                  # 按天汇总（北京时区）：执行/成功/失败/待结算/到账/未完成任务
+```
+
+**按天验证**：`logs --day` 按北京时间把每次执行聚合成一天的回馈——例如
+`【2026-11-20】执行 9 次 · 成功 4 / 失败 2 / 待结算 1 · 到账 +250 点 ·
+未完成 每日完成一项工作任务(8次)`。`outcome=pending` 表示页面点了领取但服务端
+点数没涨（结算延迟或切号后卡片未渲染），**如实记为待结算而非误报成功**，下次巡检会重试。
+
+日志写入失败绝不影响签到本身（best-effort）；测试会把日志重定向到临时目录，
+不会污染真实日志。
+
+### 本机账号切换
+
+`lib/client-switch.mjs` 通过 CDP 覆写客户端的**账号相关** Cookie
+（`Network.deleteCookies` → `Network.setCookie` → `Page.reload`），再读回 jar 比对
+会话指纹。设备类 Cookie（`ttwid` / `s_v_web_id` / `msToken` / 主题）保持不动，
+切换不会被当成一台新设备；写入时沿用原 Cookie 的 `.doubao.com` 作用域与
+`secure` / `httpOnly` 标志，避免产生同名重复项。**验证不通过立即回滚**，编辑失败
+也回滚；批量流程在 `finally` 里恢复你开始前的账号。
+
+```sh
+node accounts.mjs switch 小号      # 故意不恢复，供手动使用
+node accounts.mjs verify           # 切换 → 指纹/服务端核验 → 恢复，全程不领取
+```
+
+`verify` 是这套机制的自证：先探测 CDP 能否写入并删除一个临时 Cookie，切到另一个
+账号后用客户端新 jar 查 detail 接口（证明服务端看到的是目标账号的数据），最后
+恢复并比对指纹是否回到原账号。
+
+两个从真机逆向出来的坑（2026-11-14）：
+
+1. **`Network.deleteCookies({name})` 单传名字删不掉带作用域的 Cookie。** 残留的
+   host-only 同名项会和新写入的 `.doubao.com` 项并存，指纹读到的是旧账号的值 ——
+   这正是第一次 `verify` 出现「恢复后指纹不匹配、混合会话」的原因。现在每次删除
+   都同时按该 cookie 自身的 `domain`/`path`、按 `url`、再按裸 name 各删一次；
+   切换与恢复共用同一个写入函数，不再各自实现。
+2. **领取引擎自己会 reload 页面**，切换成功后仍可能再次漂移会话。所以两条领取
+   路径都在 `claimRewards` 里加了「点击前账号守卫」：批量路径传
+   `assertClientAccount`（漂移就重写 jar，仍不匹配就拒绝点击），插件 `checkin()`
+   hook 传 `verifyClientAccount`（**只校验、不重写**，因为该路径默认不允许擅自
+   切换你的客户端）。守卫拒绝会被 `sweepRewards` 升级成 `report.error`，
+   `checkin-all` 的退出码也会反映失败账号数，绝不会静默报成「今天已签到」。
+
+实测往返（本机双账号）：`CDP 可写 → 切到 A（指纹一致、服务端读到 A 的 4250 点）
+→ 恢复到 B（指纹回到 B）`，全程不点击任何奖励。
+
+### 批量签到
+
+```sh
+node accounts.mjs checkin-all --dry-run     # 只读：列出每个账号待领，不切换不点击
+node accounts.mjs checkin-all               # 逐个切换 → 领取已赚奖励 → 恢复原账号
+node accounts.mjs checkin-all --only 小号,主号   # 逗号分隔可指定多个
+node accounts.mjs checkin-all --tasks probe --yes    # 显式开启「做任务赚新额度」，会花额度
+```
+
+严格串行（`maxConcurrency: 1`），并且有跨进程锁
+（`doubao-accounts.json.checkin.lock`，15 分钟后自动清理）—— 每日自动化和手工
+`checkin-all` 不会同时切换客户端、互相把对方切换后的账号当「原账号」恢复。流程是：
+先快照当前会话，然后对每个账号用它自己的 Cookie 读状态、把客户端切过去、跑
+`lib/sweep.mjs` 领取全部已赚奖励并服务端复核，最后在 `finally` 里恢复原账号并释放锁。
+任一账号失败或恢复失败都会让退出码非 0，不会静默报成成功。任务模式默认 `off`
+（只领已赚、不代做任务），与全局保守默认值一致；`probe` / `full` 需要额外 `--yes`。
+`--no-restore` 可让客户端停在最后一个账号，但默认会恢复。
+
+插件 hook 层面也支持同样的能力，但**默认关闭**：设置
+`provider.doubao.autoSwitchAccounts = true`（或 `DOUBAO_AUTO_SWITCH=1`）后，
+当 magpie 为账号 A 调用 `checkin()` 而客户端登录的是 B，插件会临时切到 A、
+领取、然后恢复 B；关闭时仍然只给出明确的提示，绝不点错人的按钮。
+
+| 场景 | 默认 | 需要显式开启 |
+|---|---|---|
+| 管理多个凭证、`status` 只读盘点 | ✅ | — |
+| `checkin-all` 批量领取（命令触发） | ✅ | 领取本身即命令意图 |
+| `checkin()` hook 自动切换客户端 | ⬜ | `autoSwitchAccounts` |
+| 驱动任务赚新的 +100 额度 | ⬜ | `--tasks probe/full --yes` |
+
+> 使用边界：以上仅适用于**本机、本人自有**的账号。账号池、代他人签到、规模化
+> 养号都不在本项目的支持范围内；MIT 许可不表示平台允许这类用途，请自行遵守豆包
+> 服务条款。
+
+## 与官方 `packages/doubao-work` 的结构对齐
+
+官方上游 `magpie-community/plugins` 的 `packages/doubao-work` 是同一宿主下的参考实现。本包按它的文件划分和入口契约对齐后，可以被官方 `scripts/check.mjs` 直接验收。
+
+| 职责 | 官方 | 本包 |
+|---|---|---|
+| 插件装配 | `index.mjs`（`createPlugin` 工厂，可注入） | `index.mjs` |
+| OpenCode 1.x 纯入口 | `opencode.mjs`（只 re-export default） | `opencode.mjs` |
+| OpenCode 2.x 入口 | `opencode2.mjs`（default `{id, setup}`） | `opencode2.mjs`（官方 `scripts/opencode2.mjs` 的**原字节副本**） |
+| CDP / 客户端驱动 | `cdp.mjs` | `lib/client-checkin.mjs`、`lib/client-switch.mjs` |
+| 豆包协议 | `doubao.mjs` | `lib/im-http.mjs`、`lib/chat.mjs`、`lib/model-catalog.mjs`、`lib/conversation-model.mjs` |
+| OpenAI 兼容层 | `openai.mjs` | `lib/chat.mjs` |
+| 提示词折叠 | `prompt.mjs` | `lib/chat.mjs`（`foldHistory` / `textOf`） |
+| 真实响应夹具 | `testdata/brief-list-2026-11-13.json` | `testdata/brief-list-2026-11-13.json` |
+| 夹具回放测试 | `doubao-work.test.mjs`、`jsoncall.test.mjs` | `brief-list.test.mjs`、`model-catalog.test.mjs` |
+
+`package.json` 同步为 `main: ./opencode.mjs` + `exports["."]: ./opencode2.mjs`，`files` 显式列出每个入口。这不是改名游戏：**OpenCode 1.x 会拒绝 main 里出现非插件导出**（原来的 `_internal` 对象就是这么被拒的），**2.x 只认 default `{id, setup}`**。对齐前官方校验明确报这两条；对齐后 `✓ doubao`。fork 的 `scripts/` 里放的是官方 `check.mjs` / `opencode2.mjs` / `registry.mjs` 的原字节（校验脚本命名为 `check-upstream.mjs`），用于单包验收；仓库原有的 `scripts/check.mjs` 保留，因为其它包尚未迁移 2.x，直接替换会让全量校验失败。
+
+行为上也对齐了两处，都是实测发现的问题：
+
+1. **`brief_list` 有两种响应形状**。官方响应把模型放在 `conf.mode_list` / `conf.model_list`，且行里**没有 `agent_mode` 字段**；本包原来只认 `data.entry_list[].active_switch_conf.menu_conf.item_list` 并强制 `agent_mode === 1`，拿到官方那种响应会解析出 **0 个模型**。现在两种形状都支持（`support_models` 过滤也照官方实现），并用官方真实夹具回放验证 10 个模型（自动 / 豆包 2.1 / DeepSeek / Kimi / GLM）全部拿到可绑定的 `model_item_key`。
+2. **模型目录的降级语义**。官方在没能读到实时菜单时，给结果加 `Symbol.for("magpie.fellBack")`，让宿主保留账号原有模型选择；本包原来直接把静态表当权威结果返回，客户端一关就会覆盖用户已选的模型。现在 `cache-stale` / `fallback` / 无菜单都带该标记，登录结果也补上官方的 `name` 字段。
+
+**保留的差异**（不是没对齐，是产品线不同）：官方驱动「豆包工作」桌面窗口在云端跑一个工作任务、没有私有账号库，也不做签到；本包用 Web 会话 Cookie 直连 `/samantha/chat/completion`，而且签到活动只能在豆包客户端 webview 里点击，所以必须保留 `accounts.mjs` 凭证库、客户端账号切换和 `sync-host` 宿主注册桥。官方没有这几样对应的文件。
 
 ## Platforms
 
@@ -500,10 +843,37 @@ need Doubao models with a contract behind them, **Volcengine Ark**
 ## Tests
 
 ```sh
-HOME=$(mktemp -d) bun test      # 134 tests, no network: a local server plays Doubao
-bun ../../scripts/check.mjs doubao
+HOME=$(mktemp -d) bun test      # 288 tests, no network: a local server plays Doubao
+bun ../../scripts/check.mjs doubao            # fork 的插件契约校验
+bun ../../scripts/check-upstream.mjs doubao   # 官方上游规范（含 1.x / 2.x 入口加载）
 ```
 
 The sweep's tests inject the client, the claim engine and the task runner, so
 they never launch a GUI and never spend quota; `checkin.test.mjs` additionally
 pins `DOUBAO_CDP_PORT` to a dead port and sets `DOUBAO_CLIENT_AUTOLAUNCH=0`.
+
+## Usage boundary and disclaimer
+
+This project exists for personal learning, technical discussion and research
+into how a signed-in web session is read and a conversation's model state is
+written. It is not affiliated with ByteDance or Doubao, contains no credential
+material, and does not bypass CAPTCHA or risk controls.
+
+* **Permitted under the repository's MIT license**: reading, discussing,
+  modifying and using the code, including on your own account.
+* **Outside this project's scope**: running it for other people's accounts,
+  account pools offered as a service, bulk operation, or bypassing platform
+  controls. The MIT license does not imply Doubao permits such automation;
+  check its terms of service.
+* **Defaults**: chat / model catalog / balance and claiming already-earned
+  credit are on; driving campaign tasks to earn new credit, and switching the
+  live desktop client between accounts, are off. Multi-account credential
+  management and read-only status scans are always available locally.
+* **Risks**: account restriction, rate limiting, credit loss, breaking interface
+  changes and third-party terms-of-service issues are entirely the user's.
+  The software is provided "as is", without warranty.
+
+This package is distributed under the repository's [MIT license](../../LICENSE).
+Reading, forking and local use are permitted under that license; the software is
+provided "as is", without warranty. A permissive code license does not override
+Doubao's terms of service — read them before using automation on any account.

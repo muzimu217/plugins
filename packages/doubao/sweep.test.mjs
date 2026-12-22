@@ -196,6 +196,25 @@ describe("sweepRewards", () => {
     expect(r.ok).toBe(true)
   })
 
+  test("a refused account guard escalates to a failed report, not a quiet success", async () => {
+    let guardCalls = 0
+    const r = await sweep({
+      readStatus: async () => st({ checkedIn: false }),
+      assertAccount: () => { guardCalls++; return { ok: false, error: "指纹不匹配" } },
+      claim: async (o) => {
+        // Mirror what lib/rewards.mjs returns when its guard refuses a click.
+        const verdict = await o.assertAccount?.()
+        return verdict?.ok === false
+          ? { clicked: [], clickedCodes: [], error: verdict.error, accountGuard: { ok: false, error: verdict.error } }
+          : { clicked: [], clickedCodes: [] }
+      },
+    })
+    expect(r.error).toBe("account-guard")
+    expect(r.ok).toBe(false)
+    expect(r.notes.join(" ")).toContain("已拒绝领取")
+    expect(guardCalls).toBe(1)
+  })
+
   test("an unreachable client fails the sweep without touching the claim engine", async () => {
     let claimed = false
     const r = await sweep({
